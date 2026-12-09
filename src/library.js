@@ -1,4 +1,4 @@
-import { escapeHtml, formatRelativeTime, getCoverPalette, formatBytes } from './utils.js?v=chapterfix1'
+import { escapeHtml, formatRelativeTime, getCoverPalette, formatBytes } from './utils.js?v=tooltip2'
 
 export class LibraryView {
     #coverUrls = []
