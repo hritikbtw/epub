@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js?v=dockux2'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=dockux2'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=dockux2'
-import { ContinuousScroller } from './continuous-scroll.js?v=dockux2'
+import '../vendor/foliate-js/view.js?v=dockux4'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=dockux4'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=dockux4'
+import { ContinuousScroller } from './continuous-scroll.js?v=dockux4'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=dockux2'
+} from './themes.js?v=dockux4'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=dockux2'
+} from './db.js?v=dockux4'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=dockux2'
+} from './utils.js?v=dockux4'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -35,6 +35,7 @@ export class ReaderController {
     #activeSelection = null
     #activeAnnotation = null
     #currentLocation = null
+    #restoringLocation = false
     #footnoteHandler = new FootnoteHandler()
     #footnoteView = null
     #footnoteHref = null
@@ -226,13 +227,40 @@ export class ReaderController {
             tooltip.hidden = false
         }
 
-        mapEl.addEventListener('click', e => {
+        let dragging = false
+        let releaseFrac = null
+
+        const seekTo = frac => {
+            this.#updateProgressBars(frac)
+            this.#goToFraction(frac)
+        }
+
+        mapEl.addEventListener('pointerdown', e => {
             if (!this.view) return
-            const frac = fracFromEvent(e)
-            const seg = this.#findSegmentAtFraction(frac)
-            if (seg) this.#navigateTo(seg.bookIndex)
+            e.preventDefault()
+            dragging = true
+            releaseFrac = fracFromEvent(e)
+            try { mapEl.setPointerCapture?.(e.pointerId) } catch { /* synthetic pointers */ }
+            this.#updateProgressBars(releaseFrac)
+            updateTooltip(e)
         })
-        mapEl.addEventListener('pointermove', e => updateTooltip(e))
+        mapEl.addEventListener('pointermove', e => {
+            updateTooltip(e)
+            if (!dragging) return
+            releaseFrac = fracFromEvent(e)
+            this.#updateProgressBars(releaseFrac)
+        })
+        mapEl.addEventListener('pointerup', e => {
+            if (!dragging) return
+            dragging = false
+            const frac = releaseFrac ?? fracFromEvent(e)
+            releaseFrac = null
+            seekTo(frac)
+        })
+        mapEl.addEventListener('pointercancel', () => {
+            dragging = false
+            releaseFrac = null
+        })
         mapEl.addEventListener('mouseleave', () => {
             if (tooltip) tooltip.hidden = true
         })
@@ -366,13 +394,23 @@ export class ReaderController {
             const wantContinuous = this.settings.layout === 'scrolled'
 
             if (layoutChanged && wantContinuous && !this.scroller) {
-                await this.#activateContinuousScroll(this.#currentLocation?.cfi || this.#currentLocation?.fraction || 0)
+                this.#restoringLocation = true
+                try {
+                    await this.#activateContinuousScroll(this.#currentLocation?.cfi || this.#currentLocation?.fraction || 0)
+                } finally {
+                    this.#restoringLocation = false
+                    this.#persistProgress().catch(() => {})
+                }
             } else if (layoutChanged && !wantContinuous && this.scroller) {
                 const resumeTarget = this.scroller.currentCfi || this.scroller.currentBookIndex
                 this.#deactivateContinuousScroll()
                 this.#applyPaginatorStyles()
-                if (resumeTarget != null) {
-                    await this.view.goTo(resumeTarget)
+                this.#restoringLocation = true
+                try {
+                    if (resumeTarget != null) await this.view.goTo(resumeTarget)
+                } finally {
+                    this.#restoringLocation = false
+                    this.#persistProgress().catch(() => {})
                 }
             } else if (this.isContinuousMode) {
                 this.scroller.updateStyles(this.settings)
@@ -992,6 +1030,7 @@ export class ReaderController {
     async open(bookRecord) {
         this.close()
         this.bookRecord = bookRecord
+        this.#restoringLocation = true
 
         const stage = document.getElementById('reader-stage')
         const loading = document.getElementById('reader-loading')
@@ -1095,6 +1134,9 @@ export class ReaderController {
                 })
             }
 
+            this.#restoringLocation = false
+            await this.#persistProgress().catch(() => {})
+
             if (bookRecord.id) {
                 await updateBookProgress(bookRecord.id, { lastOpenedAt: Date.now() })
             }
@@ -1103,12 +1145,14 @@ export class ReaderController {
             document.addEventListener('click', this.#boundDocClick)
             this.#updateHistoryButtons()
         } finally {
+            this.#restoringLocation = false
             if (loading) loading.hidden = true
         }
     }
 
     close() {
         this.#persistProgress().catch(() => {})
+        this.#restoringLocation = false
         document.removeEventListener('keydown', this.#boundKeydown)
         document.removeEventListener('click', this.#boundDocClick)
         this.#stopTTS()
@@ -1312,7 +1356,7 @@ export class ReaderController {
         this.#highlightCurrentTOC(detail.tocItem?.href)
         this.#updateRunningMarginals()
         this.#updateBookmarkButton()
-        this.#saveProgressDebounced()
+        if (!this.#restoringLocation) this.#saveProgressDebounced()
     }
 
     #updateRunningMarginals() {

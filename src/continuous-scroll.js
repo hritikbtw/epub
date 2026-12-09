@@ -1,5 +1,5 @@
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=dockux2'
-import { buildBookCSS, HIGHLIGHT_COLORS, WIDTH_PRESETS } from './themes.js?v=dockux2'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=dockux4'
+import { buildBookCSS, HIGHLIGHT_COLORS, WIDTH_PRESETS } from './themes.js?v=dockux4'
 
 const debounce = (fn, wait = 120) => {
     let t
@@ -396,10 +396,13 @@ export class ContinuousScroller {
             this.#container.scrollTo({ top: Math.max(0, top), behavior: smooth ? 'smooth' : 'auto' })
             this.#currentBookIndex = entry.bookIndex
         } finally {
-            setTimeout(() => {
-                this.#isProgrammaticScroll = false
-                if (!this.#destroyed) this.#emitProgressFromScroll()
-            }, smooth ? 380 : 100)
+            await new Promise(resolve => {
+                setTimeout(() => {
+                    this.#isProgrammaticScroll = false
+                    if (!this.#destroyed) this.#emitProgressFromScroll()
+                    resolve()
+                }, smooth ? 380 : 100)
+            })
         }
     }
 

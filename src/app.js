@@ -1,11 +1,11 @@
-import { makeBook } from '../vendor/foliate-js/view.js?v=dockux2'
-import { loadSettings, applyAppTheme, saveSettings, THEMES } from './themes.js?v=dockux2'
-import { getAllBooks, getBook, saveBook, deleteBook } from './db.js?v=dockux2'
-import { LibraryView } from './library.js?v=dockux2'
-import { ReaderController } from './reader.js?v=dockux2'
+import { makeBook } from '../vendor/foliate-js/view.js?v=dockux4'
+import { loadSettings, applyAppTheme, saveSettings, THEMES } from './themes.js?v=dockux4'
+import { getAllBooks, getBook, saveBook, deleteBook } from './db.js?v=dockux4'
+import { LibraryView } from './library.js?v=dockux4'
+import { ReaderController } from './reader.js?v=dockux4'
 import {
     fingerprintFile, formatLanguageMap, formatContributor, getFormatBadge,
-} from './utils.js?v=dockux2'
+} from './utils.js?v=dockux4'
 
 const THEME_ORDER = ['light', 'stone', 'sage', 'nord', 'charcoal', 'obsidian', 'sepia']
 
