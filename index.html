@@ -241,26 +241,14 @@
 
                 <!-- Hover-only Bottom Chapter Navigator -->
                 <div id="bottom-dock-zone" class="bottom-dock-zone">
-                    <div class="bottom-hairline" aria-hidden="true">
-                        <div id="bottom-hairline-fill" class="bottom-hairline-fill"></div>
-                    </div>
-
                     <div id="bottom-dock" class="bottom-dock" role="region" aria-label="Reading progress">
                         <div class="dock-top-row">
                             <span id="dock-chapter" class="dock-chapter"></span>
                             <span id="dock-progress" class="dock-progress"></span>
                         </div>
-                        <div class="dock-controls">
-                            <button type="button" id="prev-chapter-btn" class="dock-step-btn" title="Previous chapter" aria-label="Previous chapter">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="m15 18-6-6 6-6"/></svg>
-                            </button>
-                            <div id="chapter-map" class="chapter-map" role="slider" tabindex="0" aria-label="Jump to reading position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-                                <div id="chapter-map-tooltip" class="chapter-map-tooltip" hidden></div>
-                                <div id="chapter-segments" class="chapter-segments"></div>
-                            </div>
-                            <button type="button" id="next-chapter-btn" class="dock-step-btn" title="Next chapter" aria-label="Next chapter">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="m9 18 6-6-6-6"/></svg>
-                            </button>
+                        <div id="chapter-map" class="chapter-map" role="slider" tabindex="0" aria-label="Jump to chapter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                            <div id="chapter-map-tooltip" class="chapter-map-tooltip" hidden></div>
+                            <div id="chapter-segments" class="chapter-segments"></div>
                         </div>
                     </div>
                 </div>

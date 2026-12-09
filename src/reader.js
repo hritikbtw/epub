@@ -42,6 +42,7 @@ export class ReaderController {
     #tocAnchors = new Map()
     #tocFlat = []
     #segments = [] // [{ startFrac, endFrac, label, href, bookIndex }]
+    #segmentsExact = []
     #drawerOpen = false
     #activeTab = 'toc'
     #focusMode = false
@@ -127,8 +128,7 @@ export class ReaderController {
         document.getElementById('next-page-btn')?.addEventListener('click', () => this.view?.goRight())
 
         // Bottom dock chapter prev/next buttons
-        document.getElementById('prev-chapter-btn')?.addEventListener('click', () => this.#stepChapter(-1))
-        document.getElementById('next-chapter-btn')?.addEventListener('click', () => this.#stepChapter(1))
+
 
         // Segmented chapter map interaction
         this.#initChapterMap()
@@ -160,6 +160,12 @@ export class ReaderController {
         window.addEventListener('pointerup', () => {
             document.getElementById('reader-view')?.classList.remove('is-selecting')
         }, true)
+        window.addEventListener('pagehide', () => {
+            this.#persistProgress().catch(() => {})
+        })
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') this.#persistProgress().catch(() => {})
+        })
 
         // Appearance, Selection, Annotation
         this.#initAppearanceControls()
@@ -203,27 +209,14 @@ export class ReaderController {
             tooltip.hidden = false
         }
 
-        let dragging = false
-        mapEl.addEventListener('pointerdown', e => {
+        mapEl.addEventListener('click', e => {
             if (!this.view) return
-            dragging = true
-            mapEl.setPointerCapture?.(e.pointerId)
             const frac = fracFromEvent(e)
-            this.#updateProgressBars(frac)
-            this.#goToFraction(frac)
-            updateTooltip(e)
+            const seg = this.#findSegmentAtFraction(frac)
+            if (seg) this.#navigateTo(seg.bookIndex)
         })
-        mapEl.addEventListener('pointermove', e => {
-            updateTooltip(e)
-            if (!dragging || !this.view) return
-            const frac = fracFromEvent(e)
-            this.#updateProgressBars(frac)
-            this.#goToFraction(frac)
-        })
-        mapEl.addEventListener('pointerup', () => { dragging = false })
-        mapEl.addEventListener('pointercancel', () => { dragging = false })
+        mapEl.addEventListener('pointermove', e => updateTooltip(e))
         mapEl.addEventListener('mouseleave', () => {
-            dragging = false
             if (tooltip) tooltip.hidden = true
         })
 
@@ -1094,6 +1087,7 @@ export class ReaderController {
     }
 
     close() {
+        this.#persistProgress().catch(() => {})
         document.removeEventListener('keydown', this.#boundKeydown)
         document.removeEventListener('click', this.#boundDocClick)
         this.#stopTTS()
@@ -1275,17 +1269,18 @@ export class ReaderController {
         const pct = percentFmt.format(fraction)
         const chapterLabel = detail.tocItem?.label?.trim() || ''
 
-        const segIdx = this.#findSegmentIndexAtFraction(fraction)
-        const segInfo = this.#segments.length
-            ? `Ch. ${segIdx + 1} / ${this.#segments.length}`
-            : ''
-        const locText = detail.pageItem?.label
-            ? `Page ${detail.pageItem.label}`
-            : segInfo
+        const exact = this.#findExactSegmentAtFraction(fraction)
+        let chapterPct = ''
+        if (exact) {
+            const span = Math.max(0.0001, exact.endFrac - exact.startFrac)
+            const local = Math.max(0, Math.min(1, (fraction - exact.startFrac) / span))
+            chapterPct = percentFmt.format(local)
+        }
 
         document.getElementById('reader-chapter-title').textContent = chapterLabel
         document.getElementById('dock-chapter').textContent = chapterLabel || this.bookRecord?.title || ''
-        document.getElementById('dock-progress').textContent = [pct, locText].filter(Boolean).join(' · ')
+        document.getElementById('dock-progress').textContent = [`${pct} book`, chapterPct ? `${chapterPct} chapter` : '']
+            .filter(Boolean).join(' · ')
 
         this.#updateProgressBars(fraction)
         this.#highlightCurrentTOC(detail.tocItem?.href)
@@ -1388,9 +1383,28 @@ export class ReaderController {
             }
         }
 
-        // Collapse into max ~40 visual segments if a book has hundreds of tiny files
-        this.#segments = segs
-        segEl.innerHTML = segs.map((s, idx) => `
+        this.#segmentsExact = segs
+        const MAX_RAIL_SEGMENTS = 10
+        let rail = segs
+        if (segs.length > MAX_RAIL_SEGMENTS) {
+            rail = []
+            for (let g = 0; g < MAX_RAIL_SEGMENTS; g++) {
+                const start = Math.floor(g * segs.length / MAX_RAIL_SEGMENTS)
+                const end = Math.floor((g + 1) * segs.length / MAX_RAIL_SEGMENTS)
+                if (start >= end) continue
+                const first = segs[start]
+                const last = segs[end - 1]
+                rail.push({
+                    startFrac: first.startFrac,
+                    endFrac: last.endFrac,
+                    weight: Math.max(0.015, last.endFrac - first.startFrac),
+                    label: first.label,
+                    bookIndex: first.bookIndex,
+                })
+            }
+        }
+        this.#segments = rail
+        segEl.innerHTML = rail.map((s, idx) => `
             <div class="chapter-seg" data-seg-idx="${idx}" style="flex:${s.weight.toFixed(4)}">
                 <div class="chapter-seg-fill"></div>
             </div>
@@ -1409,11 +1423,16 @@ export class ReaderController {
         return this.#segments[this.#findSegmentIndexAtFraction(frac)] || null
     }
 
+    #findExactSegmentAtFraction(frac) {
+        if (!this.#segmentsExact.length) return null
+        for (let i = this.#segmentsExact.length - 1; i >= 0; i--) {
+            if (frac >= this.#segmentsExact[i].startFrac - 0.0005) return this.#segmentsExact[i]
+        }
+        return this.#segmentsExact[0]
+    }
+
     #updateProgressBars(fraction) {
         const clamped = Math.max(0, Math.min(1, fraction))
-        const hairline = document.getElementById('bottom-hairline-fill')
-        if (hairline) hairline.style.width = `${(clamped * 100).toFixed(2)}%`
-
         const mapEl = document.getElementById('chapter-map')
         if (mapEl) mapEl.setAttribute('aria-valuenow', String(Math.round(clamped * 100)))
 
@@ -1424,7 +1443,9 @@ export class ReaderController {
             const fill = node.querySelector('.chapter-seg-fill')
             const span = Math.max(0.0001, seg.endFrac - seg.startFrac)
             const local = Math.max(0, Math.min(1, (clamped - seg.startFrac) / span))
-            if (fill) fill.style.width = `${(local * 100).toFixed(1)}%`
+            const past = clamped > seg.endFrac + 0.0005
+            if (fill) fill.style.width = past ? '100%' : `${(local * 100).toFixed(1)}%`
+            node.classList.toggle('past', past)
             node.classList.toggle('current', clamped >= seg.startFrac - 0.0005 && clamped <= seg.endFrac + 0.0005)
         })
     }

@@ -468,7 +468,25 @@ export class ContinuousScroller {
         const fraction = active.startFrac + localFrac * (active.endFrac - active.startFrac)
 
         this.#currentBookIndex = active.bookIndex
-        const cfi = active.section.cfi || this.#view.getCFI(active.bookIndex)
+        let cfi = active.section.cfi || this.#view.getCFI(active.bookIndex)
+        try {
+            const iframe = active.iframe
+            const frameRect = iframe?.getBoundingClientRect()
+            if (frameRect && active.doc?.caretRangeFromPoint) {
+                const containerRect = this.#container.getBoundingClientRect()
+                const y = containerRect.top + 100 - frameRect.top
+                if (y >= 0 && y <= frameRect.height) {
+                    const x = Math.max(4, Math.min(frameRect.width - 4, frameRect.width / 2))
+                    const range = active.doc.caretRangeFromPoint(x, y)
+                    if (range) {
+                        const exact = this.#view.getCFI(active.bookIndex, range)
+                        if (exact) cfi = exact
+                    }
+                }
+            }
+        } catch {
+            // fall back to the section CFI
+        }
         this.#currentCfi = cfi
 
         const progressInfo = this.#view.getProgressOf(active.bookIndex) || {}
