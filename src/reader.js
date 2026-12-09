@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js?v=backfix1'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=backfix1'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=backfix1'
-import { ContinuousScroller } from './continuous-scroll.js?v=backfix1'
+import '../vendor/foliate-js/view.js?v=chapterfix1'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=chapterfix1'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=chapterfix1'
+import { ContinuousScroller } from './continuous-scroll.js?v=chapterfix1'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=backfix1'
+} from './themes.js?v=chapterfix1'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=backfix1'
+} from './db.js?v=chapterfix1'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=backfix1'
+} from './utils.js?v=chapterfix1'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -1346,13 +1346,16 @@ export class ReaderController {
             ? Math.max(0, Math.min(1, detail.fraction))
             : 0
         const pct = percentFmt.format(fraction)
-        const chapterLabel = detail.tocItem?.label?.trim() || ''
+        const current = this.#findSegmentAtFraction(fraction)
+        const detailLabel = detail.tocItem?.label?.trim() || ''
+        const chapterLabel = current?.fromTOC
+            ? current.label
+            : detailLabel || current?.label || ''
 
-        const exact = this.#findExactSegmentAtFraction(fraction)
         let chapterPct = ''
-        if (exact) {
-            const span = Math.max(0.0001, exact.endFrac - exact.startFrac)
-            const local = Math.max(0, Math.min(1, (fraction - exact.startFrac) / span))
+        if (current) {
+            const span = Math.max(0.0001, current.endFrac - current.startFrac)
+            const local = Math.max(0, Math.min(1, (fraction - current.startFrac) / span))
             chapterPct = percentFmt.format(local)
         }
 
@@ -1427,63 +1430,79 @@ export class ReaderController {
 
         const fractions = this.view.getSectionFractions() || []
         const book = this.view.book
-        const linearCount = book.sections.filter(s => s.linear !== 'no').length
+        const leaves = items => items.flatMap(item =>
+            item.subitems?.length ? leaves(item.subitems) : [item])
 
+        const chapterMap = new Map()
+        for (const item of leaves(book.toc || [])) {
+            const label = (item.label || '').replace(/\s+/g, ' ').trim()
+            if (!label || !item.href) continue
+            const resolved = book.resolveHref?.(item.href)
+            if (!resolved || typeof resolved.index !== 'number') continue
+            const startFrac = fractions[resolved.index]
+            if (typeof startFrac !== 'number') continue
+            chapterMap.set(resolved.index, {
+                startFrac,
+                label,
+                bookIndex: resolved.index,
+                fromTOC: true,
+            })
+        }
+
+        const chapters = [...chapterMap.values()].sort((a, b) => a.startFrac - b.startFrac)
         const segs = []
-        if (fractions.length >= 2) {
-            for (let i = 0; i < fractions.length; i++) {
-                const startFrac = fractions[i]
-                const endFrac = i + 1 < fractions.length ? fractions[i + 1] : 1
+        if (chapters.length >= 3) {
+            if (chapters[0].startFrac > 0.0005) {
+                segs.push({
+                    startFrac: 0,
+                    endFrac: chapters[0].startFrac,
+                    weight: Math.max(0.004, chapters[0].startFrac),
+                    label: 'Front Matter',
+                    bookIndex: 0,
+                    fromTOC: false,
+                })
+            }
+            for (let i = 0; i < chapters.length; i++) {
+                const startFrac = chapters[i].startFrac
+                const endFrac = i + 1 < chapters.length ? chapters[i + 1].startFrac : 1
                 const span = endFrac - startFrac
                 if (span <= 0.0001) continue
-                const prog = this.view.getProgressOf(i)
-                const label = prog?.tocItem?.label?.trim()
-                    || this.#tocFlat[Math.min(segs.length, Math.max(0, this.#tocFlat.length - 1))]?.label
-                    || `Section ${segs.length + 1}`
                 segs.push({
+                    ...chapters[i],
                     startFrac,
                     endFrac,
-                    weight: Math.max(0.015, span),
-                    label,
-                    bookIndex: i,
+                    weight: Math.max(0.004, span),
                 })
             }
         } else {
-            const count = Math.max(1, linearCount)
+            const count = Math.max(1, fractions.length)
             for (let i = 0; i < count; i++) {
+                const startFrac = fractions[i] ?? i / count
+                const endFrac = i + 1 < count ? fractions[i + 1] : 1
+                const span = endFrac - startFrac
+                if (span <= 0.0001) continue
+                const prog = this.view.getProgressOf(i)
+                const detailLabel = prog?.tocItem?.label?.trim()
+                const label = detailLabel && !isBareChapterNumber(detailLabel)
+                    ? detailLabel
+                    : this.#tocFlat[i]?.label || `Section ${i + 1}`
                 segs.push({
-                    startFrac: i / count,
-                    endFrac: (i + 1) / count,
-                    weight: 1 / count,
-                    label: this.#tocFlat[i]?.label || `Section ${i + 1}`,
+                    startFrac,
+                    endFrac,
+                    weight: Math.max(0.004, span),
+                    label,
                     bookIndex: i,
+                    fromTOC: false,
                 })
             }
         }
 
+        this.#segments = segs
         this.#segmentsExact = segs
-        const MAX_RAIL_SEGMENTS = 10
-        let rail = segs
-        if (segs.length > MAX_RAIL_SEGMENTS) {
-            rail = []
-            for (let g = 0; g < MAX_RAIL_SEGMENTS; g++) {
-                const start = Math.floor(g * segs.length / MAX_RAIL_SEGMENTS)
-                const end = Math.floor((g + 1) * segs.length / MAX_RAIL_SEGMENTS)
-                if (start >= end) continue
-                const first = segs[start]
-                const last = segs[end - 1]
-                rail.push({
-                    startFrac: first.startFrac,
-                    endFrac: last.endFrac,
-                    weight: Math.max(0.015, last.endFrac - first.startFrac),
-                    label: first.label,
-                    bookIndex: first.bookIndex,
-                })
-            }
-        }
-        this.#segments = rail
-        segEl.innerHTML = rail.map((s, idx) => `
-            <div class="chapter-seg" data-seg-idx="${idx}" style="flex:${s.weight.toFixed(4)}">
+        segEl.style.setProperty('--seg-gap',
+            segs.length > 48 ? '1px' : segs.length > 24 ? '2px' : '3px')
+        segEl.innerHTML = segs.map((s, idx) => `
+            <div class="chapter-seg" data-seg-idx="${idx}" title="${escapeHtml(s.label)}" style="flex:${s.weight.toFixed(4)}">
                 <div class="chapter-seg-fill"></div>
             </div>
         `).join('')
