@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js'
-import { ContinuousScroller } from './continuous-scroll.js'
+import '../vendor/foliate-js/view.js?v=44a618c'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=44a618c'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=44a618c'
+import { ContinuousScroller } from './continuous-scroll.js?v=44a618c'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js'
+} from './themes.js?v=44a618c'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js'
+} from './db.js?v=44a618c'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js'
+} from './utils.js?v=44a618c'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
