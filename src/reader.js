@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js?v=lookup2'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=lookup2'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=lookup2'
-import { ContinuousScroller } from './continuous-scroll.js?v=lookup2'
+import '../vendor/foliate-js/view.js?v=lookup3'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=lookup3'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=lookup3'
+import { ContinuousScroller } from './continuous-scroll.js?v=lookup3'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=lookup2'
+} from './themes.js?v=lookup3'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=lookup2'
+} from './db.js?v=lookup3'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=lookup2'
+} from './utils.js?v=lookup3'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -820,7 +820,8 @@ export class ReaderController {
         const pad = 12
         const minTop = 56
         const rect = pop.getBoundingClientRect()
-        let left = anchorRect.left + anchorRect.width / 2 - rect.width / 2
+        // Prefer aligning the card's top-left with the selection; clamp only when needed.
+        let left = anchorRect.left
         left = Math.max(pad, Math.min(window.innerWidth - rect.width - pad, left))
         let top = anchorRect.top - rect.height - 12
         if (top < minTop) top = anchorRect.bottom + 12
