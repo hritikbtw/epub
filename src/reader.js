@@ -1,22 +1,32 @@
-import '../vendor/foliate-js/view.js?v=lookup4'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=lookup4'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=lookup4'
-import { ContinuousScroller } from './continuous-scroll.js?v=lookup4'
+import '../vendor/foliate-js/view.js?v=lookup6'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=lookup6'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=lookup6'
+import { ContinuousScroller } from './continuous-scroll.js?v=lookup6'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=lookup4'
+} from './themes.js?v=lookup6'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=lookup4'
+} from './db.js?v=lookup6'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=lookup4'
+} from './utils.js?v=lookup6'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
 const LEGACY_COLOR_MAP = { amber: 'gold', sage: 'green', sky: 'blue', rose: 'rose' }
 const resolveHighlightColor = id => HIGHLIGHT_COLORS[id] || HIGHLIGHT_COLORS[LEGACY_COLOR_MAP[id]] || HIGHLIGHT_COLORS.blue
+
+// Lookup card placement on wide screens. The card hangs off the bottom of the
+// selection; when the selection has less room below than a readable card needs,
+// it docks to the bottom edge of the viewport instead of shrinking to a sliver.
+const LOOKUP_GAP = 8
+const LOOKUP_PAD = 12
+const LOOKUP_MIN_TOP = 56
+const LOOKUP_MIN_ATTACHED = 200
+const LOOKUP_MAX_HEIGHT = 540
+const LOOKUP_MAX_VH = 0.62
 
 const isBareChapterNumber = label => {
     const s = (label || '').trim()
@@ -62,8 +72,10 @@ export class ReaderController {
     #lookupToken = 0
     #lookupKind = ''
     #lookupQuery = ''
-    #lookupAnchorRect = null
+    #lookupAnchor = null
+    #lookupFollowFrame = 0
     #annotationAnchorRect = null
+    #annotationAnchorRange = null
     #coverObjectUrl = null
     #boundKeydown
     #boundDocClick
@@ -636,16 +648,14 @@ export class ReaderController {
                 const text = sel.text
                 const rest = this.#textFromSelection(sel)
                 const action = btn.dataset.selAction
-                const anchorRect = sel.doc && sel.range
-                    ? this.#getViewportRectForLookup(sel.doc, sel.range)
-                    : null
+                const anchor = this.#anchorFromRange(sel.doc, sel.range, this.#getViewportRectForLookup)
                 this.#hideSelectionPopover()
                 this.#deselectAll()
                 if (action === 'speak') this.#speakText(text)
                 else if (action === 'speak-from') this.#speakText(rest || text)
-                else if (action === 'dictionary') this.#lookupDictionary(text, anchorRect)
-                else if (action === 'wikipedia') this.#lookupWikipedia(text, anchorRect)
-                else if (action === 'translate') this.#lookupTranslate(text, anchorRect)
+                else if (action === 'dictionary') this.#lookupDictionary(text, anchor)
+                else if (action === 'wikipedia') this.#lookupWikipedia(text, anchor)
+                else if (action === 'translate') this.#lookupTranslate(text, anchor)
             })
         })
 
@@ -795,49 +805,141 @@ export class ReaderController {
                 this.#lookupTranslate(this.#lookupQuery)
             }
         })
-        const body = document.getElementById('lookup-body')
-        if (body) {
-            new MutationObserver(() => {
-                if (!pop.hidden) this.#positionLookup(this.#lookupAnchorRect)
-            }).observe(body, { childList: true, subtree: true })
-        }
+        // Placement is anchored to the selection, so it has to follow viewport
+        // changes. Content growth needs no repositioning: attached cards grow
+        // downward, docked cards grow upward.
         window.addEventListener('resize', () => {
-            if (!pop.hidden) this.#positionLookup(this.#lookupAnchorRect)
+            if (pop.hidden) return
+            if (window.innerWidth < 760) this.#positionLookup()
+            else this.#followLookup()
         })
+        document.addEventListener('scroll', e => {
+            if (e.target instanceof Element && e.target.closest('#lookup-popover')) return
+            this.#followLookup()
+        }, { capture: true, passive: true })
     }
 
-    #positionLookup(anchorRect = this.#lookupAnchorRect) {
+    // A lookup anchor is { rect, measure? }: the last known viewport rect plus an
+    // optional live measurement of the range. Ranges survive selection clearing
+    // and reflow, so `measure` keeps the card attached to the text when the
+    // window is resized or the book scrolls.
+    #anchorFromRange(doc, range, measure) {
+        if (!doc || !range) return null
+        let rect = null
+        try {
+            rect = measure.call(this, doc, range)
+        } catch {
+            rect = null
+        }
+        return {
+            rect,
+            measure: () => measure.call(this, doc, range),
+        }
+    }
+
+    #annotationLookupAnchor() {
+        const range = this.#annotationAnchorRange
+        const rect = this.#annotationAnchorRect
+        if (!range) return rect ? { rect } : null
+        return this.#anchorFromRange(range.doc, range.range, this.#getViewportRectForLookup)
+    }
+
+    #measureLookupAnchor(anchor = this.#lookupAnchor, strict = false) {
+        if (!anchor) return null
+        try {
+            const rect = anchor.measure?.()
+            if (rect && (rect.width > 0 || rect.height > 0)
+                && Number.isFinite(rect.left) && Number.isFinite(rect.top)) {
+                anchor.rect = rect
+            } else if (strict && anchor.measure) {
+                // The range's document was unloaded; there is nothing to attach to.
+                return null
+            }
+        } catch {
+            if (strict && anchor.measure) return null
+            // Keep the last rect we measured.
+        }
+        return anchor.rect
+    }
+
+    #positionLookup(anchor = this.#lookupAnchor) {
         const pop = document.getElementById('lookup-popover')
         if (!pop) return
-        if (!anchorRect || window.innerWidth < 760) {
-            pop.classList.remove('is-anchored')
+        const rect = this.#measureLookupAnchor(anchor)
+        if (!rect || window.innerWidth < 760) {
+            // Phones (and lookups with no anchor): fixed bottom sheet.
+            pop.classList.remove('is-anchored', 'is-docked')
             pop.style.left = ''
             pop.style.top = ''
+            pop.style.bottom = ''
             pop.style.maxHeight = ''
             return
         }
         pop.classList.add('is-anchored')
         pop.hidden = false
-        const pad = 12
-        const minTop = 56
-        const rect = pop.getBoundingClientRect()
-        // Left-align with the selection; only clamp when it would overflow.
-        let left = anchorRect.left
-        left = Math.max(pad, Math.min(window.innerWidth - rect.width - pad, left))
 
-        // Always prefer below the selection. Shrink the card and scroll its body
-        // instead of flipping above when the bottom of the viewport is close.
-        let top = anchorRect.bottom + 12
-        const available = window.innerHeight - top - pad
-        const maxHeight = Math.max(120, Math.min(540, available))
-        pop.style.maxHeight = `${maxHeight}px`
-        if (available < 120) top = Math.max(minTop, window.innerHeight - maxHeight - pad)
-        top = Math.max(minTop, top)
+        const vw = window.innerWidth
+        const vh = window.innerHeight
+        const width = pop.offsetWidth
+
+        // Horizontal: the card's top-left corner tracks the selection's left
+        // edge, shifting left only when that would push it past the viewport.
+        const left = Math.max(LOOKUP_PAD, Math.min(vw - width - LOOKUP_PAD, rect.left))
+        const belowTop = rect.bottom + LOOKUP_GAP
+        const roomBelow = vh - belowTop - LOOKUP_PAD
+        const maxHeight = Math.min(LOOKUP_MAX_HEIGHT, Math.round(vh * LOOKUP_MAX_VH))
         pop.style.left = `${Math.round(left)}px`
-        pop.style.top = `${Math.round(top)}px`
+
+        if (roomBelow >= Math.min(LOOKUP_MIN_ATTACHED, maxHeight)) {
+            // Attached: hang the card off the selection's bottom edge. Height is
+            // content-driven up to the room available below the selection.
+            pop.classList.remove('is-docked')
+            pop.style.bottom = ''
+            pop.style.top = `${Math.round(Math.max(LOOKUP_MIN_TOP, belowTop))}px`
+            pop.style.maxHeight = `${Math.round(Math.min(maxHeight, roomBelow))}px`
+        } else {
+            // No readable card fits below the selection: dock it to the bottom
+            // edge at full size instead of clamping to a scrolling sliver. The
+            // left edge still lines up with the selection.
+            pop.classList.add('is-docked')
+            pop.style.top = 'auto'
+            pop.style.bottom = `${LOOKUP_PAD}px`
+            pop.style.maxHeight = `${Math.round(Math.min(maxHeight, vh - LOOKUP_PAD * 2))}px`
+        }
     }
 
-    #showLookup(kind, query, title, anchorRect = this.#lookupAnchorRect) {
+    #isLookupAnchorVisible(rect) {
+        // A selection is visible if it intersects the viewport on both axes.
+        // The horizontal check matters in paginated mode, where the rendered
+        // columns are much wider than the window and the selected text can end
+        // up in a neighbouring column after a reflow or page turn.
+        return rect.right > 0 && rect.left < window.innerWidth
+            && rect.bottom >= LOOKUP_MIN_TOP && rect.top <= window.innerHeight
+    }
+
+    #followLookup() {
+        if (!this.#lookupAnchor || window.innerWidth < 760) return
+        const pop = document.getElementById('lookup-popover')
+        if (!pop || pop.hidden) return
+        if (this.#lookupFollowFrame) return
+        this.#lookupFollowFrame = requestAnimationFrame(() => {
+            this.#lookupFollowFrame = 0
+            // The popup may have been closed while the frame was queued.
+            const anchor = this.#lookupAnchor
+            const card = document.getElementById('lookup-popover')
+            if (!anchor || !card || card.hidden) return
+            const rect = this.#measureLookupAnchor(anchor, true)
+            // The selection scrolled or reflowed out of sight: dismiss the
+            // lookup rather than stranding the card next to empty space.
+            if (!rect || !this.#isLookupAnchorVisible(rect)) {
+                this.#hideLookup()
+                return
+            }
+            this.#positionLookup()
+        })
+    }
+
+    #showLookup(kind, query, title, anchor = this.#lookupAnchor) {
         const pop = document.getElementById('lookup-popover')
         const titleEl = document.getElementById('lookup-title')
         const body = document.getElementById('lookup-body')
@@ -845,13 +947,13 @@ export class ReaderController {
         if (!pop || !titleEl || !body) return 0
         this.#lookupKind = kind
         this.#lookupQuery = query
-        this.#lookupAnchorRect = anchorRect
         this.#lookupToken++
         titleEl.textContent = title
         if (lang) lang.hidden = kind !== 'translate'
         body.innerHTML = '<div class="lookup-loading">Looking up…</div>'
+        this.#lookupAnchor = anchor || null
         pop.hidden = false
-        this.#positionLookup(anchorRect)
+        this.#positionLookup()
         return this.#lookupToken
     }
 
@@ -859,13 +961,18 @@ export class ReaderController {
         this.#lookupToken++
         this.#lookupKind = ''
         this.#lookupQuery = ''
-        this.#lookupAnchorRect = null
+        this.#lookupAnchor = null
+        if (this.#lookupFollowFrame) {
+            cancelAnimationFrame(this.#lookupFollowFrame)
+            this.#lookupFollowFrame = 0
+        }
         const pop = document.getElementById('lookup-popover')
         if (pop) {
             pop.hidden = true
-            pop.classList.remove('is-anchored')
+            pop.classList.remove('is-anchored', 'is-docked')
             pop.style.left = ''
             pop.style.top = ''
+            pop.style.bottom = ''
             pop.style.maxHeight = ''
         }
     }
@@ -877,10 +984,10 @@ export class ReaderController {
             + (url ? `<a class="lookup-source" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(label)}</a>` : '')
     }
 
-    async #lookupDictionary(text, anchorRect = this.#lookupAnchorRect) {
+    async #lookupDictionary(text, anchor = this.#lookupAnchor) {
         const word = (text || '').match(/[\p{L}\p{N}'’-]+/u)?.[0] || ''
         if (!word) return
-        const token = this.#showLookup('dictionary', text, 'Dictionary', anchorRect)
+        const token = this.#showLookup('dictionary', text, 'Dictionary', anchor)
         const ctrl = new AbortController()
         const timer = setTimeout(() => ctrl.abort(), 12000)
         try {
@@ -911,10 +1018,10 @@ export class ReaderController {
         }
     }
 
-    async #lookupWikipedia(text, anchorRect = this.#lookupAnchorRect) {
+    async #lookupWikipedia(text, anchor = this.#lookupAnchor) {
         const query = (text || '').replace(/\s+/g, ' ').trim().slice(0, 120)
         if (!query) return
-        const token = this.#showLookup('wikipedia', text, 'Wikipedia', anchorRect)
+        const token = this.#showLookup('wikipedia', text, 'Wikipedia', anchor)
         const ctrl = new AbortController()
         const timer = setTimeout(() => ctrl.abort(), 12000)
         try {
@@ -941,12 +1048,12 @@ export class ReaderController {
         }
     }
 
-    async #lookupTranslate(text, anchorRect = this.#lookupAnchorRect) {
+    async #lookupTranslate(text, anchor = this.#lookupAnchor) {
         const query = (text || '').trim()
         if (!query) return
         const target = document.getElementById('lookup-lang')?.value || 'es'
         const source = (this.bookRecord?.language || 'en').split('-')[0].toLowerCase() || 'en'
-        const token = this.#showLookup('translate', text, 'Translate', anchorRect)
+        const token = this.#showLookup('translate', text, 'Translate', anchor)
         if (source === target) {
             this.#lookupError('Pick a different target language.', null)
             return
@@ -1038,23 +1145,23 @@ export class ReaderController {
         document.getElementById('ann-dict-btn')?.addEventListener('click', e => {
             e.stopPropagation()
             const text = annText()
-            const anchorRect = this.#annotationAnchorRect
+            const anchor = this.#annotationLookupAnchor()
             this.#hideAnnotationPopover()
-            this.#lookupDictionary(text, anchorRect)
+            this.#lookupDictionary(text, anchor)
         })
         document.getElementById('ann-wiki-btn')?.addEventListener('click', e => {
             e.stopPropagation()
             const text = annText()
-            const anchorRect = this.#annotationAnchorRect
+            const anchor = this.#annotationLookupAnchor()
             this.#hideAnnotationPopover()
-            this.#lookupWikipedia(text, anchorRect)
+            this.#lookupWikipedia(text, anchor)
         })
         document.getElementById('ann-translate-btn')?.addEventListener('click', e => {
             e.stopPropagation()
             const text = annText()
-            const anchorRect = this.#annotationAnchorRect
+            const anchor = this.#annotationLookupAnchor()
             this.#hideAnnotationPopover()
-            this.#lookupTranslate(text, anchorRect)
+            this.#lookupTranslate(text, anchor)
         })
 
         document.getElementById('ann-delete-btn')?.addEventListener('click', async e => {
@@ -1427,6 +1534,10 @@ export class ReaderController {
         this.#currentLocation = detail
         this.#hideSelectionPopover()
         this.#hideAnnotationPopover()
+        // Paginated page turns scroll inside foliate-view's shadow root, so no
+        // scroll event reaches the document. Relocation is the only signal that
+        // the anchored text may have moved off the page.
+        this.#followLookup()
 
         const fraction = typeof detail.fraction === 'number' && !Number.isNaN(detail.fraction)
             ? Math.max(0, Math.min(1, detail.fraction))
@@ -1979,9 +2090,11 @@ export class ReaderController {
         if (doc && range) {
             const rect = this.#getViewportRectForRange(doc, range)
             this.#annotationAnchorRect = rect
+            this.#annotationAnchorRange = { doc, range }
             this.#positionPopover(pop, rect)
         } else {
             this.#annotationAnchorRect = null
+            this.#annotationAnchorRange = null
             pop.hidden = false
             pop.style.left = `${Math.round((window.innerWidth - 300) / 2)}px`
             pop.style.top = '110px'
@@ -1993,6 +2106,7 @@ export class ReaderController {
         const pop = document.getElementById('annotation-popover')
         if (pop) pop.hidden = true
         this.#annotationAnchorRect = null
+        this.#annotationAnchorRange = null
         this.#activeAnnotation = null
     }
 

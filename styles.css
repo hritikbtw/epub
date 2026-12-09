@@ -1779,6 +1779,11 @@ foliate-view::part(foot) {
     bottom: auto;
     transform: none;
 }
+/* Docked fallback (wide screens): no room below the selection, so the card is
+   pinned to the bottom edge at full height instead of shrinking to a sliver. */
+.lookup-popover.is-docked {
+    box-shadow: 0 -10px 34px -20px rgba(0, 0, 0, 0.4), var(--shadow-lg);
+}
 .lookup-header {
     display: flex;
     align-items: center;
