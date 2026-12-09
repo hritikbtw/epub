@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js?v=tooltip2'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=tooltip2'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=tooltip2'
-import { ContinuousScroller } from './continuous-scroll.js?v=tooltip2'
+import '../vendor/foliate-js/view.js?v=icons1'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=icons1'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=icons1'
+import { ContinuousScroller } from './continuous-scroll.js?v=icons1'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=tooltip2'
+} from './themes.js?v=icons1'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=tooltip2'
+} from './db.js?v=icons1'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=tooltip2'
+} from './utils.js?v=icons1'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -626,28 +626,7 @@ export class ReaderController {
             this.#findText(q)
         })
 
-        const moreBtn = document.getElementById('sel-more-btn')
-        const moreMenu = document.getElementById('sel-more-menu')
-        moreBtn?.addEventListener('click', e => {
-            e.stopPropagation()
-            if (!moreMenu) return
-            if (!moreMenu.hidden) {
-                this.#closeSelectionMore()
-                return
-            }
-            moreMenu.hidden = false
-            moreBtn.setAttribute('aria-expanded', 'true')
-            const menuHeight = moreMenu.offsetHeight
-            const buttonRect = moreBtn.getBoundingClientRect()
-            if (buttonRect.top < menuHeight + 16) {
-                moreMenu.style.top = 'calc(100% + 7px)'
-                moreMenu.style.bottom = 'auto'
-            } else {
-                moreMenu.style.top = 'auto'
-                moreMenu.style.bottom = 'calc(100% + 7px)'
-            }
-        })
-        moreMenu?.querySelectorAll('[data-sel-action]').forEach(btn => {
+        pop.querySelectorAll('[data-sel-action]').forEach(btn => {
             btn.addEventListener('click', e => {
                 e.stopPropagation()
                 const sel = this.#activeSelection
@@ -655,7 +634,6 @@ export class ReaderController {
                 const text = sel.text
                 const rest = this.#textFromSelection(sel)
                 const action = btn.dataset.selAction
-                this.#closeSelectionMore()
                 this.#hideSelectionPopover()
                 this.#deselectAll()
                 if (action === 'speak') this.#speakText(text)
@@ -665,13 +643,6 @@ export class ReaderController {
                 else if (action === 'translate') this.#lookupTranslate(text)
             })
         })
-    }
-
-    #closeSelectionMore() {
-        const menu = document.getElementById('sel-more-menu')
-        const btn = document.getElementById('sel-more-btn')
-        if (menu) menu.hidden = true
-        if (btn) btn.setAttribute('aria-expanded', 'false')
     }
 
     #findText(text) {
@@ -1195,7 +1166,6 @@ export class ReaderController {
         this.#headerScrollCleanup?.()
         this.#headerScrollCleanup = null
         document.getElementById('reader-view')?.classList.remove('is-selecting', 'has-selection')
-        this.#closeSelectionMore()
         this.#closeFootnote()
         this.#hideSelectionPopover()
         this.#hideAnnotationPopover()
@@ -1847,7 +1817,6 @@ export class ReaderController {
         const pop = document.getElementById('selection-popover')
         if (pop) pop.hidden = true
         document.getElementById('reader-view')?.classList.remove('has-selection')
-        this.#closeSelectionMore()
         this.#activeSelection = null
     }
 
@@ -2307,11 +2276,6 @@ export class ReaderController {
         if (selPop && !selPop.hidden && !selPop.contains(e.target)) {
             this.#hideSelectionPopover()
         }
-        const moreMenu = document.getElementById('sel-more-menu')
-        if (moreMenu && !moreMenu.hidden
-            && !e.target.closest('#sel-more-menu') && !e.target.closest('#sel-more-btn')) {
-            this.#closeSelectionMore()
-        }
         const lookup = document.getElementById('lookup-popover')
         if (lookup && !lookup.hidden && !lookup.contains(e.target)) {
             this.#hideLookup()
@@ -2326,7 +2290,6 @@ export class ReaderController {
         if (e.key === 'Escape') {
             if (!document.getElementById('lookup-popover')?.hidden) return this.#hideLookup()
             if (this.#ttsActive) return this.#stopTTS()
-            if (!document.getElementById('sel-more-menu')?.hidden) return this.#closeSelectionMore()
             if (!document.getElementById('footnote-card')?.hidden) return this.#closeFootnote()
             if (!document.getElementById('annotation-popover')?.hidden) return this.#hideAnnotationPopover()
             if (!document.getElementById('selection-popover')?.hidden) return this.#hideSelectionPopover()

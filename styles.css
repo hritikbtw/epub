@@ -1701,37 +1701,24 @@ foliate-view::part(foot) {
     border-radius: var(--radius-sm);
     cursor: pointer;
 }
-.sel-action:hover { background: rgba(255, 255, 255, 0.14); }
-
-.sel-more-menu {
-    position: absolute;
-    right: 0;
-    bottom: calc(100% + 7px);
-    min-width: 205px;
-    padding: 5px;
-    display: flex;
-    flex-direction: column;
-    background: var(--ink);
-    color: var(--bg);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: var(--radius);
-    box-shadow: var(--shadow-lg);
-    z-index: 51;
-}
-.sel-more-menu[hidden] { display: none; }
-.sel-more-menu button {
+.sel-icon {
+    width: 28px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    padding: 0;
     border: 0;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: inherit;
-    text-align: left;
-    font-size: 12px;
-    font-weight: 500;
-    padding: 7px 9px;
-    border-radius: var(--radius-sm);
+    opacity: 0.78;
     cursor: pointer;
-    white-space: nowrap;
 }
-.sel-more-menu button:hover { background: rgba(255, 255, 255, 0.14); }
+.sel-icon:hover {
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.14);
+}
+.sel-icon svg { width: 16px; height: 16px; }
 
 /* Lookup popover (dictionary / wikipedia / translate) */
 .lookup-popover {
@@ -1799,15 +1786,18 @@ foliate-view::part(foot) {
     border-bottom: 1px solid var(--border);
 }
 .ann-tool {
+    width: 28px;
+    height: 28px;
+    display: grid;
+    place-items: center;
+    padding: 0;
     border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--ink-muted);
-    font-size: 11px;
-    font-weight: 500;
-    padding: 3px 7px;
-    border-radius: var(--radius-sm);
     cursor: pointer;
 }
+.ann-tool svg { width: 15px; height: 15px; }
 .ann-tool:hover { color: var(--ink); border-color: var(--border-strong); background: var(--surface); }
 
 /* TTS status bar */
