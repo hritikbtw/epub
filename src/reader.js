@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js?v=44a618c'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=44a618c'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=44a618c'
-import { ContinuousScroller } from './continuous-scroll.js?v=44a618c'
+import '../vendor/foliate-js/view.js?v=dockux2'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=dockux2'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=dockux2'
+import { ContinuousScroller } from './continuous-scroll.js?v=dockux2'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=44a618c'
+} from './themes.js?v=dockux2'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=44a618c'
+} from './db.js?v=dockux2'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=44a618c'
+} from './utils.js?v=dockux2'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -53,6 +53,7 @@ export class ReaderController {
     #headerHideTimer = null
     #dockHideTimer = null
     #dockHovering = false
+    #dockHoldUntil = 0
     #ttsActive = false
     #ttsChunks = []
     #ttsIndex = 0
@@ -98,6 +99,9 @@ export class ReaderController {
         dock?.addEventListener('pointerleave', () => {
             this.#dockHovering = false
             this.#scheduleDockHide()
+        })
+        dock?.addEventListener('click', () => {
+            this.#showDock(3200)
         })
 
         // Header buttons
@@ -1113,6 +1117,7 @@ export class ReaderController {
         this.#headerAutoHidden = false
         this.#headerHovering = false
         this.#dockHovering = false
+        this.#dockHoldUntil = 0
         this.#cancelDockHide()
         document.getElementById('reader-view')?.classList.remove('dock-open')
         this.#headerScrollCleanup?.()
@@ -1694,6 +1699,9 @@ export class ReaderController {
     #showSelectionPopover(doc, range) {
         const pop = document.getElementById('selection-popover')
         if (!pop) return
+        this.#cancelDockHide()
+        this.#dockHoldUntil = 0
+        document.getElementById('reader-view')?.classList.remove('dock-open')
         document.getElementById('reader-view')?.classList.add('has-selection')
         const rect = this.#getViewportRectForRange(doc, range)
         this.#positionPopover(pop, rect)
@@ -1702,7 +1710,7 @@ export class ReaderController {
     #hideSelectionPopover() {
         const pop = document.getElementById('selection-popover')
         if (pop) pop.hidden = true
-        document.getElementById('reader-view')?.classList.remove('has-selection', 'dock-open')
+        document.getElementById('reader-view')?.classList.remove('has-selection')
         this.#closeSelectionMore()
         this.#activeSelection = null
     }
@@ -2074,18 +2082,24 @@ export class ReaderController {
         }
     }
 
-    #showDock() {
+    #showDock(holdMs = 2000) {
         this.#cancelDockHide()
+        this.#dockHoldUntil = Math.max(this.#dockHoldUntil, Date.now() + holdMs)
         document.getElementById('reader-view')?.classList.add('dock-open')
     }
 
     #scheduleDockHide() {
         this.#cancelDockHide()
+        const wait = Math.max(0, this.#dockHoldUntil - Date.now()) + 350
         this.#dockHideTimer = setTimeout(() => {
             this.#dockHideTimer = null
             if (this.#dockHovering) return
+            if (Date.now() < this.#dockHoldUntil) {
+                this.#scheduleDockHide()
+                return
+            }
             document.getElementById('reader-view')?.classList.remove('dock-open')
-        }, 300)
+        }, wait)
     }
 
     #onDockHover(atBottom) {
