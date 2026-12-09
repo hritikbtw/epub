@@ -1,4 +1,4 @@
-import { escapeHtml, formatRelativeTime, getCoverPalette, formatBytes } from './utils.js?v=lookup3'
+import { escapeHtml, formatRelativeTime, getCoverPalette, formatBytes } from './utils.js?v=lookup4'
 
 export class LibraryView {
     #coverUrls = []

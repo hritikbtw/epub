@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js?v=lookup3'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=lookup3'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=lookup3'
-import { ContinuousScroller } from './continuous-scroll.js?v=lookup3'
+import '../vendor/foliate-js/view.js?v=lookup4'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=lookup4'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=lookup4'
+import { ContinuousScroller } from './continuous-scroll.js?v=lookup4'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=lookup3'
+} from './themes.js?v=lookup4'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=lookup3'
+} from './db.js?v=lookup4'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=lookup3'
+} from './utils.js?v=lookup4'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -813,6 +813,7 @@ export class ReaderController {
             pop.classList.remove('is-anchored')
             pop.style.left = ''
             pop.style.top = ''
+            pop.style.maxHeight = ''
             return
         }
         pop.classList.add('is-anchored')
@@ -820,12 +821,18 @@ export class ReaderController {
         const pad = 12
         const minTop = 56
         const rect = pop.getBoundingClientRect()
-        // Prefer aligning the card's top-left with the selection; clamp only when needed.
+        // Left-align with the selection; only clamp when it would overflow.
         let left = anchorRect.left
         left = Math.max(pad, Math.min(window.innerWidth - rect.width - pad, left))
-        let top = anchorRect.top - rect.height - 12
-        if (top < minTop) top = anchorRect.bottom + 12
-        top = Math.max(minTop, Math.min(window.innerHeight - rect.height - pad, top))
+
+        // Always prefer below the selection. Shrink the card and scroll its body
+        // instead of flipping above when the bottom of the viewport is close.
+        let top = anchorRect.bottom + 12
+        const available = window.innerHeight - top - pad
+        const maxHeight = Math.max(120, Math.min(540, available))
+        pop.style.maxHeight = `${maxHeight}px`
+        if (available < 120) top = Math.max(minTop, window.innerHeight - maxHeight - pad)
+        top = Math.max(minTop, top)
         pop.style.left = `${Math.round(left)}px`
         pop.style.top = `${Math.round(top)}px`
     }
@@ -859,6 +866,7 @@ export class ReaderController {
             pop.classList.remove('is-anchored')
             pop.style.left = ''
             pop.style.top = ''
+            pop.style.maxHeight = ''
         }
     }
 
