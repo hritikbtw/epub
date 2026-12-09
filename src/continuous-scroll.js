@@ -318,6 +318,13 @@ export class ContinuousScroller {
                 })
             })
         })
+
+        doc.addEventListener('pointermove', e => {
+            if (e.pointerType === 'touch') return
+            const rect = entry.iframe?.getBoundingClientRect()
+            if (!rect) return
+            this.#callbacks.onHeaderHover?.(rect.top + e.clientY <= 58)
+        }, { passive: true })
     }
 
     updateStyles(settings) {

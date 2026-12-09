@@ -47,6 +47,9 @@ export class ReaderController {
     #focusMode = false
     #headerScrollCleanup = null
     #lastScrollTop = 0
+    #headerAutoHidden = false
+    #headerHovering = false
+    #headerHideTimer = null
     #ttsActive = false
     #ttsChunks = []
     #ttsIndex = 0
@@ -74,6 +77,15 @@ export class ReaderController {
     }
 
     #initStaticUI() {
+        const header = document.getElementById('reader-header')
+        header?.addEventListener('pointerenter', () => this.#cancelHeaderHide())
+        header?.addEventListener('pointerleave', () => this.#scheduleHeaderHide())
+
+        document.getElementById('reader-view')?.addEventListener('pointermove', e => {
+            if (e.pointerType === 'touch') return
+            this.#onHeaderHover(e.clientY <= 58)
+        }, { passive: true })
+
         // Header buttons
         document.getElementById('back-library-btn')?.addEventListener('click', () => {
             this.#callbacks.onCloseReader()
@@ -425,11 +437,11 @@ export class ReaderController {
                 if (!document.getElementById('appearance-popover')?.hidden) return this.#closeAppearancePopover()
                 if (!document.getElementById('annotation-popover')?.hidden) return this.#hideAnnotationPopover()
                 if (!document.getElementById('footnote-card')?.hidden) return this.#closeFootnote()
-                this.#setFocusMode(!this.#focusMode)
             },
             onScrollStart: () => {
                 this.#hideSelectionPopover()
             },
+            onHeaderHover: atTop => this.#onHeaderHover(atTop),
             onKeydown: e => this.#onKeydown(e),
         })
 
@@ -441,7 +453,20 @@ export class ReaderController {
             const top = contEl.scrollTop
             const delta = top - this.#lastScrollTop
             this.#lastScrollTop = top
-            if (delta < -2 && this.#focusMode) this.#setFocusMode(false)
+            if (Math.abs(delta) < 4) return
+            if (top <= 4) {
+                this.#headerAutoHidden = false
+                this.#setFocusMode(false)
+                return
+            }
+            if (delta > 0) {
+                if (this.#headerHovering) return
+                this.#headerAutoHidden = true
+                if (!this.#readerUiOpen()) this.#setFocusMode(true)
+            } else {
+                this.#headerAutoHidden = false
+                this.#setFocusMode(false)
+            }
         }
         contEl.addEventListener('scroll', onHeaderScroll, { passive: true })
         this.#headerScrollCleanup = () => contEl.removeEventListener('scroll', onHeaderScroll)
@@ -961,6 +986,9 @@ export class ReaderController {
         const loading = document.getElementById('reader-loading')
         if (loading) loading.hidden = false
 
+        this.#headerAutoHidden = false
+        this.#headerHovering = false
+        this.#cancelHeaderHide()
         this.#setFocusMode(false)
         this.#hideSelectionPopover()
         this.#hideAnnotationPopover()
@@ -1070,6 +1098,9 @@ export class ReaderController {
         document.removeEventListener('click', this.#boundDocClick)
         this.#stopTTS()
         this.#hideLookup()
+        this.#cancelHeaderHide()
+        this.#headerAutoHidden = false
+        this.#headerHovering = false
         this.#headerScrollCleanup?.()
         this.#headerScrollCleanup = null
         document.getElementById('reader-view')?.classList.remove('is-selecting', 'has-selection')
@@ -1129,6 +1160,13 @@ export class ReaderController {
             document.getElementById('reader-view')?.classList.remove('is-selecting')
         })
 
+        doc.addEventListener('pointermove', e => {
+            if (e.pointerType === 'touch') return
+            const rect = doc.defaultView?.frameElement?.getBoundingClientRect()
+            if (!rect) return
+            this.#onHeaderHover(rect.top + e.clientY <= 58)
+        }, { passive: true })
+
         const handleSelectEnd = () => {
             requestAnimationFrame(() => {
                 const sel = doc.getSelection()
@@ -1185,7 +1223,6 @@ export class ReaderController {
                     return
                 }
             }
-            this.#setFocusMode(!this.#focusMode)
         })
 
         doc.addEventListener('contextmenu', e => {
@@ -1215,10 +1252,14 @@ export class ReaderController {
             const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY
             if (Math.abs(delta) < 28) return
             wheelCooldown = now
-            if (delta > 0) this.view?.next()
-            else {
+            if (delta > 0) {
+                this.#headerAutoHidden = true
+                if (!this.#headerHovering && !this.#readerUiOpen()) this.#setFocusMode(true)
+                this.view?.next()
+            } else {
+                this.#headerAutoHidden = false
+                this.#setFocusMode(false)
                 this.view?.prev()
-                if (this.#focusMode) this.#setFocusMode(false)
             }
         }, { passive: true })
     }
@@ -1969,6 +2010,43 @@ export class ReaderController {
         document.getElementById('reader-view')?.classList.toggle('focus-mode', enabled)
     }
 
+    #readerUiOpen() {
+        return !document.getElementById('appearance-popover')?.hidden
+            || !document.getElementById('selection-popover')?.hidden
+            || !document.getElementById('annotation-popover')?.hidden
+            || !document.getElementById('lookup-popover')?.hidden
+            || !document.getElementById('footnote-card')?.hidden
+    }
+
+    #cancelHeaderHide() {
+        if (this.#headerHideTimer) {
+            clearTimeout(this.#headerHideTimer)
+            this.#headerHideTimer = null
+        }
+    }
+
+    #onHeaderHover(atTop) {
+        if (atTop) {
+            this.#headerHovering = true
+            this.#cancelHeaderHide()
+            if (this.#focusMode) this.#setFocusMode(false)
+        } else if (this.#headerHovering) {
+            this.#headerHovering = false
+            this.#scheduleHeaderHide()
+        }
+    }
+
+    #scheduleHeaderHide() {
+        this.#cancelHeaderHide()
+        if (!this.#headerAutoHidden) return
+        this.#headerHideTimer = setTimeout(() => {
+            this.#headerHideTimer = null
+            if (!this.#headerAutoHidden || this.#headerHovering) return
+            if (this.#readerUiOpen()) return
+            this.#setFocusMode(true)
+        }, 650)
+    }
+
     #toggleFullscreen() {
         if (!document.fullscreenElement) {
             document.documentElement.requestFullscreen?.().catch(() => {})
@@ -2036,7 +2114,10 @@ export class ReaderController {
             if (!document.getElementById('selection-popover')?.hidden) return this.#hideSelectionPopover()
             if (!document.getElementById('appearance-popover')?.hidden) return this.#closeAppearancePopover()
             if (this.#drawerOpen && window.innerWidth < 900) return this.closeDrawer()
-            if (this.#focusMode) return this.#setFocusMode(false)
+            if (this.#focusMode) {
+                this.#headerAutoHidden = false
+                return this.#setFocusMode(false)
+            }
             return
         }
 
