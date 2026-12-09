@@ -1773,6 +1773,12 @@ foliate-view::part(foot) {
     overflow: hidden;
 }
 .lookup-popover[hidden] { display: none; }
+
+.lookup-popover.is-anchored {
+    left: auto;
+    bottom: auto;
+    transform: none;
+}
 .lookup-header {
     display: flex;
     align-items: center;

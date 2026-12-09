@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js?v=icons2'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=icons2'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=icons2'
-import { ContinuousScroller } from './continuous-scroll.js?v=icons2'
+import '../vendor/foliate-js/view.js?v=lookup2'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=lookup2'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=lookup2'
+import { ContinuousScroller } from './continuous-scroll.js?v=lookup2'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=icons2'
+} from './themes.js?v=lookup2'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=icons2'
+} from './db.js?v=lookup2'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=icons2'
+} from './utils.js?v=lookup2'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -62,6 +62,8 @@ export class ReaderController {
     #lookupToken = 0
     #lookupKind = ''
     #lookupQuery = ''
+    #lookupAnchorRect = null
+    #annotationAnchorRect = null
     #coverObjectUrl = null
     #boundKeydown
     #boundDocClick
@@ -634,13 +636,16 @@ export class ReaderController {
                 const text = sel.text
                 const rest = this.#textFromSelection(sel)
                 const action = btn.dataset.selAction
+                const anchorRect = sel.doc && sel.range
+                    ? this.#getViewportRectForLookup(sel.doc, sel.range)
+                    : null
                 this.#hideSelectionPopover()
                 this.#deselectAll()
                 if (action === 'speak') this.#speakText(text)
                 else if (action === 'speak-from') this.#speakText(rest || text)
-                else if (action === 'dictionary') this.#lookupDictionary(text)
-                else if (action === 'wikipedia') this.#lookupWikipedia(text)
-                else if (action === 'translate') this.#lookupTranslate(text)
+                else if (action === 'dictionary') this.#lookupDictionary(text, anchorRect)
+                else if (action === 'wikipedia') this.#lookupWikipedia(text, anchorRect)
+                else if (action === 'translate') this.#lookupTranslate(text, anchorRect)
             })
         })
 
@@ -790,9 +795,41 @@ export class ReaderController {
                 this.#lookupTranslate(this.#lookupQuery)
             }
         })
+        const body = document.getElementById('lookup-body')
+        if (body) {
+            new MutationObserver(() => {
+                if (!pop.hidden) this.#positionLookup(this.#lookupAnchorRect)
+            }).observe(body, { childList: true, subtree: true })
+        }
+        window.addEventListener('resize', () => {
+            if (!pop.hidden) this.#positionLookup(this.#lookupAnchorRect)
+        })
     }
 
-    #showLookup(kind, query, title) {
+    #positionLookup(anchorRect = this.#lookupAnchorRect) {
+        const pop = document.getElementById('lookup-popover')
+        if (!pop) return
+        if (!anchorRect || window.innerWidth < 760) {
+            pop.classList.remove('is-anchored')
+            pop.style.left = ''
+            pop.style.top = ''
+            return
+        }
+        pop.classList.add('is-anchored')
+        pop.hidden = false
+        const pad = 12
+        const minTop = 56
+        const rect = pop.getBoundingClientRect()
+        let left = anchorRect.left + anchorRect.width / 2 - rect.width / 2
+        left = Math.max(pad, Math.min(window.innerWidth - rect.width - pad, left))
+        let top = anchorRect.top - rect.height - 12
+        if (top < minTop) top = anchorRect.bottom + 12
+        top = Math.max(minTop, Math.min(window.innerHeight - rect.height - pad, top))
+        pop.style.left = `${Math.round(left)}px`
+        pop.style.top = `${Math.round(top)}px`
+    }
+
+    #showLookup(kind, query, title, anchorRect = this.#lookupAnchorRect) {
         const pop = document.getElementById('lookup-popover')
         const titleEl = document.getElementById('lookup-title')
         const body = document.getElementById('lookup-body')
@@ -800,11 +837,13 @@ export class ReaderController {
         if (!pop || !titleEl || !body) return 0
         this.#lookupKind = kind
         this.#lookupQuery = query
+        this.#lookupAnchorRect = anchorRect
         this.#lookupToken++
         titleEl.textContent = title
         if (lang) lang.hidden = kind !== 'translate'
         body.innerHTML = '<div class="lookup-loading">Looking up…</div>'
         pop.hidden = false
+        this.#positionLookup(anchorRect)
         return this.#lookupToken
     }
 
@@ -812,8 +851,14 @@ export class ReaderController {
         this.#lookupToken++
         this.#lookupKind = ''
         this.#lookupQuery = ''
+        this.#lookupAnchorRect = null
         const pop = document.getElementById('lookup-popover')
-        if (pop) pop.hidden = true
+        if (pop) {
+            pop.hidden = true
+            pop.classList.remove('is-anchored')
+            pop.style.left = ''
+            pop.style.top = ''
+        }
     }
 
     #lookupError(message, url, label = 'Search the web') {
@@ -823,10 +868,10 @@ export class ReaderController {
             + (url ? `<a class="lookup-source" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(label)}</a>` : '')
     }
 
-    async #lookupDictionary(text) {
+    async #lookupDictionary(text, anchorRect = this.#lookupAnchorRect) {
         const word = (text || '').match(/[\p{L}\p{N}'’-]+/u)?.[0] || ''
         if (!word) return
-        const token = this.#showLookup('dictionary', text, 'Dictionary')
+        const token = this.#showLookup('dictionary', text, 'Dictionary', anchorRect)
         const ctrl = new AbortController()
         const timer = setTimeout(() => ctrl.abort(), 12000)
         try {
@@ -857,10 +902,10 @@ export class ReaderController {
         }
     }
 
-    async #lookupWikipedia(text) {
+    async #lookupWikipedia(text, anchorRect = this.#lookupAnchorRect) {
         const query = (text || '').replace(/\s+/g, ' ').trim().slice(0, 120)
         if (!query) return
-        const token = this.#showLookup('wikipedia', text, 'Wikipedia')
+        const token = this.#showLookup('wikipedia', text, 'Wikipedia', anchorRect)
         const ctrl = new AbortController()
         const timer = setTimeout(() => ctrl.abort(), 12000)
         try {
@@ -887,12 +932,12 @@ export class ReaderController {
         }
     }
 
-    async #lookupTranslate(text) {
+    async #lookupTranslate(text, anchorRect = this.#lookupAnchorRect) {
         const query = (text || '').trim()
         if (!query) return
         const target = document.getElementById('lookup-lang')?.value || 'es'
         const source = (this.bookRecord?.language || 'en').split('-')[0].toLowerCase() || 'en'
-        const token = this.#showLookup('translate', text, 'Translate')
+        const token = this.#showLookup('translate', text, 'Translate', anchorRect)
         if (source === target) {
             this.#lookupError('Pick a different target language.', null)
             return
@@ -984,20 +1029,23 @@ export class ReaderController {
         document.getElementById('ann-dict-btn')?.addEventListener('click', e => {
             e.stopPropagation()
             const text = annText()
+            const anchorRect = this.#annotationAnchorRect
             this.#hideAnnotationPopover()
-            this.#lookupDictionary(text)
+            this.#lookupDictionary(text, anchorRect)
         })
         document.getElementById('ann-wiki-btn')?.addEventListener('click', e => {
             e.stopPropagation()
             const text = annText()
+            const anchorRect = this.#annotationAnchorRect
             this.#hideAnnotationPopover()
-            this.#lookupWikipedia(text)
+            this.#lookupWikipedia(text, anchorRect)
         })
         document.getElementById('ann-translate-btn')?.addEventListener('click', e => {
             e.stopPropagation()
             const text = annText()
+            const anchorRect = this.#annotationAnchorRect
             this.#hideAnnotationPopover()
-            this.#lookupTranslate(text)
+            this.#lookupTranslate(text, anchorRect)
         })
 
         document.getElementById('ann-delete-btn')?.addEventListener('click', async e => {
@@ -1800,6 +1848,20 @@ export class ReaderController {
         }
     }
 
+    #getViewportRectForLookup(doc, range) {
+        const frame = doc.defaultView?.frameElement
+        const frameRect = frame ? frame.getBoundingClientRect() : { left: 0, top: 0 }
+        const r = range.getBoundingClientRect()
+        return {
+            left: frameRect.left + r.left,
+            right: frameRect.left + r.right,
+            top: frameRect.top + r.top,
+            bottom: frameRect.top + r.bottom,
+            width: r.width,
+            height: r.height,
+        }
+    }
+
     #getViewportRectForRange(doc, range) {
         const frame = doc.defaultView?.frameElement
         const frameRect = frame ? frame.getBoundingClientRect() : { left: 0, top: 0 }
@@ -1907,8 +1969,10 @@ export class ReaderController {
         const doc = docOverride || range?.startContainer?.ownerDocument
         if (doc && range) {
             const rect = this.#getViewportRectForRange(doc, range)
+            this.#annotationAnchorRect = rect
             this.#positionPopover(pop, rect)
         } else {
+            this.#annotationAnchorRect = null
             pop.hidden = false
             pop.style.left = `${Math.round((window.innerWidth - 300) / 2)}px`
             pop.style.top = '110px'
@@ -1919,6 +1983,7 @@ export class ReaderController {
     #hideAnnotationPopover() {
         const pop = document.getElementById('annotation-popover')
         if (pop) pop.hidden = true
+        this.#annotationAnchorRect = null
         this.#activeAnnotation = null
     }
 
