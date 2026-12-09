@@ -301,6 +301,23 @@ export class ContinuousScroller {
         }
         doc.addEventListener('mouseup', onSelectEnd)
         doc.addEventListener('touchend', () => setTimeout(onSelectEnd, 60))
+
+        doc.addEventListener('contextmenu', e => {
+            const sel = doc.getSelection()
+            const text = sel?.toString().replace(/\s+/g, ' ').trim() || ''
+            if (!sel || sel.isCollapsed || !text) return
+            e.preventDefault()
+            requestAnimationFrame(() => {
+                const current = doc.getSelection()
+                if (!current || current.isCollapsed) return
+                const range = current.getRangeAt(0).cloneRange()
+                const cfi = this.#view.getCFI(bookIndex, range)
+                if (cfi) this.#callbacks.onSelection?.({
+                    text: current.toString().replace(/\s+/g, ' ').trim(),
+                    cfi, range, doc, index: bookIndex,
+                })
+            })
+        })
     }
 
     updateStyles(settings) {

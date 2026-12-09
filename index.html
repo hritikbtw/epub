@@ -339,7 +339,16 @@
             <span class="sel-divider"></span>
             <button type="button" id="sel-note-btn" class="sel-action">Note</button>
             <button type="button" id="sel-copy-btn" class="sel-action">Copy</button>
-            <button type="button" id="sel-search-btn" class="sel-action">Search</button>
+            <button type="button" id="sel-search-btn" class="sel-action">Find</button>
+            <span class="sel-divider"></span>
+            <button type="button" id="sel-more-btn" class="sel-action" aria-haspopup="true" aria-expanded="false">More</button>
+            <div id="sel-more-menu" class="sel-more-menu" role="menu" hidden>
+                <button type="button" data-sel-action="speak" role="menuitem">Speak</button>
+                <button type="button" data-sel-action="speak-from" role="menuitem">Read from Here</button>
+                <button type="button" data-sel-action="dictionary" role="menuitem">Look Up in Dictionary</button>
+                <button type="button" data-sel-action="wikipedia" role="menuitem">Look Up in Wikipedia</button>
+                <button type="button" data-sel-action="translate" role="menuitem">Translate</button>
+            </div>
         </div>
 
         <!-- Existing Highlight Inspector Popover -->
@@ -350,6 +359,13 @@
             </div>
             <blockquote id="ann-quote" class="ann-quote"></blockquote>
             <textarea id="ann-note-input" class="ann-textarea" rows="3" placeholder="Add a note..."></textarea>
+            <div class="ann-tools">
+                <button type="button" id="ann-speak-btn" class="ann-tool">Speak</button>
+                <button type="button" id="ann-find-btn" class="ann-tool">Find</button>
+                <button type="button" id="ann-dict-btn" class="ann-tool">Dictionary</button>
+                <button type="button" id="ann-wiki-btn" class="ann-tool">Wikipedia</button>
+                <button type="button" id="ann-translate-btn" class="ann-tool">Translate</button>
+            </div>
             <div class="ann-actions">
                 <button type="button" id="ann-delete-btn" class="btn btn-danger-ghost btn-sm">Delete</button>
                 <div class="ann-actions-right">
@@ -369,6 +385,25 @@
                 </div>
             </div>
             <div id="footnote-body" class="footnote-body"></div>
+        </div>
+
+        <!-- Dictionary / Wikipedia / Translation result -->
+        <div id="lookup-popover" class="lookup-popover" hidden>
+            <div class="lookup-header">
+                <span id="lookup-title" class="lookup-title">Look up</span>
+                <div class="lookup-header-actions">
+                    <select id="lookup-lang" class="select-input lookup-lang" aria-label="Translate to" hidden></select>
+                    <button type="button" id="lookup-close-btn" class="icon-btn icon-btn-xs" aria-label="Close lookup">&times;</button>
+                </div>
+            </div>
+            <div id="lookup-body" class="lookup-body"></div>
+        </div>
+
+        <!-- Text-to-speech status -->
+        <div id="tts-indicator" class="tts-indicator" hidden>
+            <span class="tts-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span>Reading aloud</span>
+            <button type="button" id="tts-stop-btn" class="tts-stop">Stop</button>
         </div>
     </div>
 

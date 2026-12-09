@@ -45,6 +45,14 @@ export class ReaderController {
     #drawerOpen = false
     #activeTab = 'toc'
     #focusMode = false
+    #headerScrollCleanup = null
+    #lastScrollTop = 0
+    #ttsActive = false
+    #ttsChunks = []
+    #ttsIndex = 0
+    #lookupToken = 0
+    #lookupKind = ''
+    #lookupQuery = ''
     #coverObjectUrl = null
     #boundKeydown
     #boundDocClick
@@ -137,10 +145,16 @@ export class ReaderController {
             searchInput.focus()
         })
 
+        window.addEventListener('pointerup', () => {
+            document.getElementById('reader-view')?.classList.remove('is-selecting')
+        }, true)
+
         // Appearance, Selection, Annotation
         this.#initAppearanceControls()
         this.#initSelectionPopover()
         this.#initAnnotationPopover()
+        this.#initLookupPopover()
+        this.#initTTSControls()
 
         // Footnote card controls
         document.getElementById('footnote-close-btn')?.addEventListener('click', () => {
@@ -402,6 +416,12 @@ export class ReaderController {
                 return prevented
             },
             onPageClick: () => {
+                if (!document.getElementById('selection-popover')?.hidden) {
+                    this.#hideSelectionPopover()
+                    this.#deselectAll()
+                    return
+                }
+                if (!document.getElementById('lookup-popover')?.hidden) return this.#hideLookup()
                 if (!document.getElementById('appearance-popover')?.hidden) return this.#closeAppearancePopover()
                 if (!document.getElementById('annotation-popover')?.hidden) return this.#hideAnnotationPopover()
                 if (!document.getElementById('footnote-card')?.hidden) return this.#closeFootnote()
@@ -414,11 +434,24 @@ export class ReaderController {
         })
 
         await this.scroller.open(startTarget)
+
+        this.#headerScrollCleanup?.()
+        this.#lastScrollTop = contEl.scrollTop
+        const onHeaderScroll = () => {
+            const top = contEl.scrollTop
+            const delta = top - this.#lastScrollTop
+            this.#lastScrollTop = top
+            if (delta < -2 && this.#focusMode) this.#setFocusMode(false)
+        }
+        contEl.addEventListener('scroll', onHeaderScroll, { passive: true })
+        this.#headerScrollCleanup = () => contEl.removeEventListener('scroll', onHeaderScroll)
     }
 
     #deactivateContinuousScroll() {
         this.scroller?.destroy()
         this.scroller = null
+        this.#headerScrollCleanup?.()
+        this.#headerScrollCleanup = null
         const contEl = document.getElementById('continuous-stage')
         if (contEl) contEl.hidden = true
         if (this.view) this.view.hidden = false
@@ -485,16 +518,304 @@ export class ReaderController {
         })
         document.getElementById('sel-search-btn')?.addEventListener('click', e => {
             e.stopPropagation()
-            const q = this.#activeSelection?.text?.slice(0, 80)?.trim()
+            const q = this.#activeSelection?.text
             this.#hideSelectionPopover()
             this.#deselectAll()
-            if (q) {
-                this.openDrawer('search')
-                const input = document.getElementById('book-search-input')
-                if (input) input.value = q
-                this.#runSearch(q)
+            this.#findText(q)
+        })
+
+        const moreBtn = document.getElementById('sel-more-btn')
+        const moreMenu = document.getElementById('sel-more-menu')
+        moreBtn?.addEventListener('click', e => {
+            e.stopPropagation()
+            if (!moreMenu) return
+            if (!moreMenu.hidden) {
+                this.#closeSelectionMore()
+                return
+            }
+            moreMenu.hidden = false
+            moreBtn.setAttribute('aria-expanded', 'true')
+            const menuHeight = moreMenu.offsetHeight
+            const buttonRect = moreBtn.getBoundingClientRect()
+            if (buttonRect.top < menuHeight + 16) {
+                moreMenu.style.top = 'calc(100% + 7px)'
+                moreMenu.style.bottom = 'auto'
+            } else {
+                moreMenu.style.top = 'auto'
+                moreMenu.style.bottom = 'calc(100% + 7px)'
             }
         })
+        moreMenu?.querySelectorAll('[data-sel-action]').forEach(btn => {
+            btn.addEventListener('click', e => {
+                e.stopPropagation()
+                const sel = this.#activeSelection
+                if (!sel) return
+                const text = sel.text
+                const rest = this.#textFromSelection(sel)
+                const action = btn.dataset.selAction
+                this.#closeSelectionMore()
+                this.#hideSelectionPopover()
+                this.#deselectAll()
+                if (action === 'speak') this.#speakText(text)
+                else if (action === 'speak-from') this.#speakText(rest || text)
+                else if (action === 'dictionary') this.#lookupDictionary(text)
+                else if (action === 'wikipedia') this.#lookupWikipedia(text)
+                else if (action === 'translate') this.#lookupTranslate(text)
+            })
+        })
+    }
+
+    #closeSelectionMore() {
+        const menu = document.getElementById('sel-more-menu')
+        const btn = document.getElementById('sel-more-btn')
+        if (menu) menu.hidden = true
+        if (btn) btn.setAttribute('aria-expanded', 'false')
+    }
+
+    #findText(text) {
+        const q = (text || '').slice(0, 80).trim()
+        if (!q) return
+        this.openDrawer('search')
+        const input = document.getElementById('book-search-input')
+        if (input) input.value = q
+        this.#runSearch(q)
+    }
+
+    #textFromSelection(sel) {
+        if (!sel?.range || !sel?.doc) return sel?.text || ''
+        try {
+            const end = sel.doc.createRange()
+            end.setStart(sel.range.startContainer, sel.range.startOffset)
+            end.setEnd(sel.doc.body, sel.doc.body.childNodes.length)
+            return end.toString().replace(/[ \t]+/g, ' ').trim()
+        } catch {
+            return sel.text || ''
+        }
+    }
+
+    #chunkText(text) {
+        const clean = (text || '').replace(/\s+/g, ' ').trim()
+        if (!clean) return []
+        const sentences = clean.match(/[^.!?]+[.!?]+[”’"']?|.+$/g) || [clean]
+        const chunks = []
+        let buffer = ''
+        for (const sentence of sentences) {
+            if ((buffer + ' ' + sentence).length > 900 && buffer) {
+                chunks.push(buffer.trim())
+                buffer = sentence
+            } else {
+                buffer += ` ${sentence}`
+            }
+        }
+        if (buffer.trim()) chunks.push(buffer.trim())
+        return chunks
+    }
+
+    #initTTSControls() {
+        document.getElementById('tts-stop-btn')?.addEventListener('click', e => {
+            e.stopPropagation()
+            this.#stopTTS()
+        })
+    }
+
+    #speakText(text) {
+        if (!('speechSynthesis' in window)) {
+            this.#callbacks.onToast('Speech is not supported in this browser')
+            return
+        }
+        const voices = window.speechSynthesis.getVoices?.() || []
+        if (!voices.length) {
+            this.#callbacks.onToast('No speech voices are available in this browser')
+            return
+        }
+        this.#stopTTS()
+        const chunks = this.#chunkText(text)
+        if (!chunks.length) return
+        this.#ttsActive = true
+        this.#ttsChunks = chunks
+        this.#ttsIndex = 0
+        const indicator = document.getElementById('tts-indicator')
+        if (indicator) indicator.hidden = false
+        this.#speakNextChunk()
+    }
+
+    #speakNextChunk() {
+        if (!this.#ttsActive) return
+        if (this.#ttsIndex >= this.#ttsChunks.length) {
+            this.#stopTTS()
+            return
+        }
+        const utterance = new SpeechSynthesisUtterance(this.#ttsChunks[this.#ttsIndex++])
+        const lang = (this.bookRecord?.language || 'en').split('-')[0]
+        if (lang) utterance.lang = lang
+        utterance.rate = 1
+        utterance.onend = () => this.#speakNextChunk()
+        utterance.onerror = event => {
+            if (event.error !== 'interrupted' && event.error !== 'canceled') this.#stopTTS()
+        }
+        window.speechSynthesis.speak(utterance)
+    }
+
+    #stopTTS() {
+        this.#ttsActive = false
+        this.#ttsChunks = []
+        this.#ttsIndex = 0
+        try { window.speechSynthesis?.cancel() } catch { /* ignore */ }
+        const indicator = document.getElementById('tts-indicator')
+        if (indicator) indicator.hidden = true
+    }
+
+    #initLookupPopover() {
+        const pop = document.getElementById('lookup-popover')
+        if (!pop) return
+        document.getElementById('lookup-close-btn')?.addEventListener('click', e => {
+            e.stopPropagation()
+            this.#hideLookup()
+        })
+        const lang = document.getElementById('lookup-lang')
+        if (!lang) return
+        const options = [
+            ['es', 'Spanish'], ['fr', 'French'], ['de', 'German'], ['hi', 'Hindi'],
+            ['ja', 'Japanese'], ['zh', 'Chinese'], ['ru', 'Russian'], ['ar', 'Arabic'],
+            ['pt', 'Portuguese'], ['it', 'Italian'],
+        ]
+        lang.innerHTML = options.map(([code, name]) =>
+            `<option value="${code}">${name}</option>`).join('')
+        const system = (navigator.language || 'en').split('-')[0]
+        lang.value = system !== 'en' && options.some(([code]) => code === system) ? system : 'es'
+        lang.addEventListener('change', () => {
+            if (this.#lookupKind === 'translate' && this.#lookupQuery) {
+                this.#lookupTranslate(this.#lookupQuery)
+            }
+        })
+    }
+
+    #showLookup(kind, query, title) {
+        const pop = document.getElementById('lookup-popover')
+        const titleEl = document.getElementById('lookup-title')
+        const body = document.getElementById('lookup-body')
+        const lang = document.getElementById('lookup-lang')
+        if (!pop || !titleEl || !body) return 0
+        this.#lookupKind = kind
+        this.#lookupQuery = query
+        this.#lookupToken++
+        titleEl.textContent = title
+        if (lang) lang.hidden = kind !== 'translate'
+        body.innerHTML = '<div class="lookup-loading">Looking up…</div>'
+        pop.hidden = false
+        return this.#lookupToken
+    }
+
+    #hideLookup() {
+        this.#lookupToken++
+        this.#lookupKind = ''
+        this.#lookupQuery = ''
+        const pop = document.getElementById('lookup-popover')
+        if (pop) pop.hidden = true
+    }
+
+    #lookupError(message, url, label = 'Search the web') {
+        const body = document.getElementById('lookup-body')
+        if (!body) return
+        body.innerHTML = `<p class="lookup-error">${escapeHtml(message)}</p>`
+            + (url ? `<a class="lookup-source" href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(label)}</a>` : '')
+    }
+
+    async #lookupDictionary(text) {
+        const word = (text || '').match(/[\p{L}\p{N}'’-]+/u)?.[0] || ''
+        if (!word) return
+        const token = this.#showLookup('dictionary', text, 'Dictionary')
+        const ctrl = new AbortController()
+        const timer = setTimeout(() => ctrl.abort(), 12000)
+        try {
+            const res = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`, { signal: ctrl.signal })
+            if (!res.ok) throw new Error(`No definition found for “${word}”`)
+            const data = await res.json()
+            if (token !== this.#lookupToken) return
+            const entry = Array.isArray(data) ? data[0] : null
+            if (!entry) throw new Error(`No definition found for “${word}”`)
+            const phonetic = entry.phonetic || entry.phonetics?.find(p => p.text)?.text || ''
+            const meanings = (entry.meanings || []).slice(0, 3).map(meaning => {
+                const defs = (meaning.definitions || []).slice(0, 4).map(def =>
+                    `<li>${escapeHtml(def.definition)}${def.example ? `<br><span class="lookup-pos">“${escapeHtml(def.example)}”</span>` : ''}</li>`).join('')
+                return `<p class="lookup-pos">${escapeHtml(meaning.partOfSpeech || 'definition')}</p><ol>${defs}</ol>`
+            }).join('')
+            const body = document.getElementById('lookup-body')
+            if (!body) return
+            body.innerHTML = `<h4>${escapeHtml(entry.word || word)}</h4>`
+                + (phonetic ? `<div class="lookup-phonetic">${escapeHtml(phonetic)}</div>` : '')
+                + meanings
+                + `<a class="lookup-source" href="https://www.dictionaryapi.dev" target="_blank" rel="noopener">dictionaryapi.dev</a>`
+        } catch (error) {
+            if (token !== this.#lookupToken) return
+            this.#lookupError(error.message || 'Dictionary lookup failed',
+                `https://www.google.com/search?q=define+${encodeURIComponent(word)}`, 'Search for a definition')
+        } finally {
+            clearTimeout(timer)
+        }
+    }
+
+    async #lookupWikipedia(text) {
+        const query = (text || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+        if (!query) return
+        const token = this.#showLookup('wikipedia', text, 'Wikipedia')
+        const ctrl = new AbortController()
+        const timer = setTimeout(() => ctrl.abort(), 12000)
+        try {
+            const res = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(query)}`, {
+                signal: ctrl.signal,
+                headers: { Accept: 'application/json' },
+            })
+            if (!res.ok) throw new Error(`No Wikipedia article found for “${query}”`)
+            const data = await res.json()
+            if (token !== this.#lookupToken) return
+            const body = document.getElementById('lookup-body')
+            if (!body) return
+            const thumb = data.thumbnail?.source
+            body.innerHTML = (thumb ? `<img class="lookup-thumb" src="${escapeHtml(thumb)}" alt="">` : '')
+                + `<h4>${escapeHtml(data.title || query)}</h4>`
+                + `<p>${escapeHtml(data.extract || 'No summary available.')}</p>`
+                + `<a class="lookup-source" href="${escapeHtml(data.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${encodeURIComponent(query)}`)}" target="_blank" rel="noopener">Read on Wikipedia</a>`
+        } catch (error) {
+            if (token !== this.#lookupToken) return
+            this.#lookupError(error.message || 'Wikipedia lookup failed',
+                `https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(query)}`, 'Search Wikipedia')
+        } finally {
+            clearTimeout(timer)
+        }
+    }
+
+    async #lookupTranslate(text) {
+        const query = (text || '').trim()
+        if (!query) return
+        const target = document.getElementById('lookup-lang')?.value || 'es'
+        const source = (this.bookRecord?.language || 'en').split('-')[0].toLowerCase() || 'en'
+        const token = this.#showLookup('translate', text, 'Translate')
+        if (source === target) {
+            this.#lookupError('Pick a different target language.', null)
+            return
+        }
+        const ctrl = new AbortController()
+        const timer = setTimeout(() => ctrl.abort(), 12000)
+        try {
+            const res = await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(query.slice(0, 500))}&langpair=${encodeURIComponent(source)}|${encodeURIComponent(target)}`, { signal: ctrl.signal })
+            if (!res.ok) throw new Error('Translation service unavailable')
+            const data = await res.json()
+            if (token !== this.#lookupToken) return
+            const translated = data?.responseData?.translatedText
+            if (!translated || /MYMEMORY WARNING/i.test(translated)) throw new Error('No translation available')
+            const body = document.getElementById('lookup-body')
+            if (!body) return
+            body.innerHTML = `<div class="lookup-translation">${escapeHtml(translated)}</div>`
+                + `<p class="lookup-pos">${escapeHtml(source.toUpperCase())} → ${escapeHtml(target.toUpperCase())}</p>`
+                + `<a class="lookup-source" href="https://translate.google.com/?sl=${encodeURIComponent(source)}&tl=${encodeURIComponent(target)}&text=${encodeURIComponent(query.slice(0, 300))}" target="_blank" rel="noopener">Open in Google Translate</a>`
+        } catch (error) {
+            if (token !== this.#lookupToken) return
+            this.#lookupError(error.message || 'Translation failed',
+                `https://translate.google.com/?sl=${encodeURIComponent(source)}&tl=${encodeURIComponent(target)}&text=${encodeURIComponent(query.slice(0, 300))}`, 'Open in Google Translate')
+        } finally {
+            clearTimeout(timer)
+        }
     }
 
     #deselectAll() {
@@ -545,6 +866,36 @@ export class ReaderController {
             } catch {
                 // ignore
             }
+        })
+
+        const annText = () => this.#activeAnnotation?.text?.trim() || ''
+        document.getElementById('ann-speak-btn')?.addEventListener('click', e => {
+            e.stopPropagation()
+            this.#speakText(annText())
+        })
+        document.getElementById('ann-find-btn')?.addEventListener('click', e => {
+            e.stopPropagation()
+            const text = annText()
+            this.#hideAnnotationPopover()
+            this.#findText(text)
+        })
+        document.getElementById('ann-dict-btn')?.addEventListener('click', e => {
+            e.stopPropagation()
+            const text = annText()
+            this.#hideAnnotationPopover()
+            this.#lookupDictionary(text)
+        })
+        document.getElementById('ann-wiki-btn')?.addEventListener('click', e => {
+            e.stopPropagation()
+            const text = annText()
+            this.#hideAnnotationPopover()
+            this.#lookupWikipedia(text)
+        })
+        document.getElementById('ann-translate-btn')?.addEventListener('click', e => {
+            e.stopPropagation()
+            const text = annText()
+            this.#hideAnnotationPopover()
+            this.#lookupTranslate(text)
         })
 
         document.getElementById('ann-delete-btn')?.addEventListener('click', async e => {
@@ -717,6 +1068,12 @@ export class ReaderController {
     close() {
         document.removeEventListener('keydown', this.#boundKeydown)
         document.removeEventListener('click', this.#boundDocClick)
+        this.#stopTTS()
+        this.#hideLookup()
+        this.#headerScrollCleanup?.()
+        this.#headerScrollCleanup = null
+        document.getElementById('reader-view')?.classList.remove('is-selecting', 'has-selection')
+        this.#closeSelectionMore()
         this.#closeFootnote()
         this.#hideSelectionPopover()
         this.#hideAnnotationPopover()
@@ -762,6 +1119,16 @@ export class ReaderController {
     #onSectionLoad({ doc, index }) {
         doc.addEventListener('keydown', this.#boundKeydown)
 
+        doc.addEventListener('pointerdown', () => {
+            document.getElementById('reader-view')?.classList.add('is-selecting')
+        })
+        doc.addEventListener('pointerup', () => {
+            document.getElementById('reader-view')?.classList.remove('is-selecting')
+        })
+        doc.addEventListener('pointercancel', () => {
+            document.getElementById('reader-view')?.classList.remove('is-selecting')
+        })
+
         const handleSelectEnd = () => {
             requestAnimationFrame(() => {
                 const sel = doc.getSelection()
@@ -778,6 +1145,7 @@ export class ReaderController {
                 const cfi = this.view?.getCFI(index, range)
                 if (!cfi) return
                 this.#activeSelection = { text, cfi, range, doc, index }
+                document.getElementById('reader-view')?.classList.add('has-selection')
                 this.#showSelectionPopover(doc, range)
             })
         }
@@ -786,6 +1154,12 @@ export class ReaderController {
         doc.addEventListener('touchend', () => setTimeout(handleSelectEnd, 60))
 
         doc.addEventListener('click', e => {
+            if (!document.getElementById('selection-popover')?.hidden) {
+                this.#hideSelectionPopover()
+                this.#deselectAll()
+                return
+            }
+            if (!document.getElementById('lookup-popover')?.hidden) return this.#hideLookup()
             if (!document.getElementById('appearance-popover')?.hidden) return this.#closeAppearancePopover()
             if (!document.getElementById('annotation-popover')?.hidden) return this.#hideAnnotationPopover()
             if (!document.getElementById('footnote-card')?.hidden) return this.#closeFootnote()
@@ -814,6 +1188,25 @@ export class ReaderController {
             this.#setFocusMode(!this.#focusMode)
         })
 
+        doc.addEventListener('contextmenu', e => {
+            const sel = doc.getSelection()
+            const text = sel?.toString().replace(/\s+/g, ' ').trim() || ''
+            if (!sel || sel.isCollapsed || !text) return
+            e.preventDefault()
+            requestAnimationFrame(() => {
+                const current = doc.getSelection()
+                if (!current || current.isCollapsed) return
+                const range = current.getRangeAt(0).cloneRange()
+                const cfi = this.view?.getCFI(index, range)
+                if (!cfi) return
+                this.#activeSelection = {
+                    text: current.toString().replace(/\s+/g, ' ').trim(),
+                    cfi, range, doc, index,
+                }
+                this.#showSelectionPopover(doc, range)
+            })
+        })
+
         let wheelCooldown = 0
         doc.addEventListener('wheel', e => {
             if (this.isContinuousMode || this.view?.isFixedLayout) return
@@ -823,7 +1216,10 @@ export class ReaderController {
             if (Math.abs(delta) < 28) return
             wheelCooldown = now
             if (delta > 0) this.view?.next()
-            else this.view?.prev()
+            else {
+                this.view?.prev()
+                if (this.#focusMode) this.#setFocusMode(false)
+            }
         }, { passive: true })
     }
 
@@ -1215,6 +1611,7 @@ export class ReaderController {
     #showSelectionPopover(doc, range) {
         const pop = document.getElementById('selection-popover')
         if (!pop) return
+        document.getElementById('reader-view')?.classList.add('has-selection')
         const rect = this.#getViewportRectForRange(doc, range)
         this.#positionPopover(pop, rect)
     }
@@ -1222,6 +1619,8 @@ export class ReaderController {
     #hideSelectionPopover() {
         const pop = document.getElementById('selection-popover')
         if (pop) pop.hidden = true
+        document.getElementById('reader-view')?.classList.remove('has-selection')
+        this.#closeSelectionMore()
         this.#activeSelection = null
     }
 
@@ -1612,6 +2011,15 @@ export class ReaderController {
         if (selPop && !selPop.hidden && !selPop.contains(e.target)) {
             this.#hideSelectionPopover()
         }
+        const moreMenu = document.getElementById('sel-more-menu')
+        if (moreMenu && !moreMenu.hidden
+            && !e.target.closest('#sel-more-menu') && !e.target.closest('#sel-more-btn')) {
+            this.#closeSelectionMore()
+        }
+        const lookup = document.getElementById('lookup-popover')
+        if (lookup && !lookup.hidden && !lookup.contains(e.target)) {
+            this.#hideLookup()
+        }
     }
 
     #onKeydown(e) {
@@ -1620,6 +2028,9 @@ export class ReaderController {
         const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || e.target?.isContentEditable
 
         if (e.key === 'Escape') {
+            if (!document.getElementById('lookup-popover')?.hidden) return this.#hideLookup()
+            if (this.#ttsActive) return this.#stopTTS()
+            if (!document.getElementById('sel-more-menu')?.hidden) return this.#closeSelectionMore()
             if (!document.getElementById('footnote-card')?.hidden) return this.#closeFootnote()
             if (!document.getElementById('annotation-popover')?.hidden) return this.#hideAnnotationPopover()
             if (!document.getElementById('selection-popover')?.hidden) return this.#hideSelectionPopover()

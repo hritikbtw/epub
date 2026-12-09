@@ -411,6 +411,13 @@ export class View extends HTMLElement {
                 this.#emit('show-annotation', { value, index, range })
             }
         }, false)
+        doc.addEventListener('contextmenu', e => {
+            const [value, range] = overlayer.hitTest(e)
+            if (value && !value.startsWith(SEARCH_PREFIX)) {
+                e.preventDefault()
+                this.#emit('show-annotation', { value, index, range })
+            }
+        }, false)
 
         const list = this.#searchResults.get(index)
         if (list) for (const item of list) this.addAnnotation(item)
