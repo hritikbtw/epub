@@ -51,6 +51,8 @@ export class ReaderController {
     #headerAutoHidden = false
     #headerHovering = false
     #headerHideTimer = null
+    #dockHideTimer = null
+    #dockHovering = false
     #ttsActive = false
     #ttsChunks = []
     #ttsIndex = 0
@@ -85,7 +87,18 @@ export class ReaderController {
         document.getElementById('reader-view')?.addEventListener('pointermove', e => {
             if (e.pointerType === 'touch') return
             this.#onHeaderHover(e.clientY <= 58)
+            this.#onDockHover(e.clientY >= window.innerHeight - 64)
         }, { passive: true })
+
+        const dock = document.getElementById('bottom-dock')
+        dock?.addEventListener('pointerenter', () => {
+            this.#dockHovering = true
+            this.#showDock()
+        })
+        dock?.addEventListener('pointerleave', () => {
+            this.#dockHovering = false
+            this.#scheduleDockHide()
+        })
 
         // Header buttons
         document.getElementById('back-library-btn')?.addEventListener('click', () => {
@@ -435,6 +448,7 @@ export class ReaderController {
                 this.#hideSelectionPopover()
             },
             onHeaderHover: atTop => this.#onHeaderHover(atTop),
+            onDockHover: atBottom => this.#onDockHover(atBottom),
             onKeydown: e => this.#onKeydown(e),
         })
 
@@ -982,6 +996,9 @@ export class ReaderController {
         this.#headerAutoHidden = false
         this.#headerHovering = false
         this.#cancelHeaderHide()
+        this.#dockHovering = false
+        this.#cancelDockHide()
+        document.getElementById('reader-view')?.classList.remove('dock-open')
         this.#setFocusMode(false)
         this.#hideSelectionPopover()
         this.#hideAnnotationPopover()
@@ -1095,6 +1112,9 @@ export class ReaderController {
         this.#cancelHeaderHide()
         this.#headerAutoHidden = false
         this.#headerHovering = false
+        this.#dockHovering = false
+        this.#cancelDockHide()
+        document.getElementById('reader-view')?.classList.remove('dock-open')
         this.#headerScrollCleanup?.()
         this.#headerScrollCleanup = null
         document.getElementById('reader-view')?.classList.remove('is-selecting', 'has-selection')
@@ -1158,7 +1178,9 @@ export class ReaderController {
             if (e.pointerType === 'touch') return
             const rect = doc.defaultView?.frameElement?.getBoundingClientRect()
             if (!rect) return
-            this.#onHeaderHover(rect.top + e.clientY <= 58)
+            const viewportY = rect.top + e.clientY
+            this.#onHeaderHover(viewportY <= 58)
+            this.#onDockHover(viewportY >= window.innerHeight - 64)
         }, { passive: true })
 
         const handleSelectEnd = () => {
@@ -1279,8 +1301,7 @@ export class ReaderController {
 
         document.getElementById('reader-chapter-title').textContent = chapterLabel
         document.getElementById('dock-chapter').textContent = chapterLabel || this.bookRecord?.title || ''
-        document.getElementById('dock-progress').textContent = [`${pct} book`, chapterPct ? `${chapterPct} chapter` : '']
-            .filter(Boolean).join(' · ')
+        document.getElementById('dock-progress').textContent = chapterPct ? `${pct}/${chapterPct}` : pct
 
         this.#updateProgressBars(fraction)
         this.#highlightCurrentTOC(detail.tocItem?.href)
@@ -1681,7 +1702,7 @@ export class ReaderController {
     #hideSelectionPopover() {
         const pop = document.getElementById('selection-popover')
         if (pop) pop.hidden = true
-        document.getElementById('reader-view')?.classList.remove('has-selection')
+        document.getElementById('reader-view')?.classList.remove('has-selection', 'dock-open')
         this.#closeSelectionMore()
         this.#activeSelection = null
     }
@@ -2044,6 +2065,32 @@ export class ReaderController {
             clearTimeout(this.#headerHideTimer)
             this.#headerHideTimer = null
         }
+    }
+
+    #cancelDockHide() {
+        if (this.#dockHideTimer) {
+            clearTimeout(this.#dockHideTimer)
+            this.#dockHideTimer = null
+        }
+    }
+
+    #showDock() {
+        this.#cancelDockHide()
+        document.getElementById('reader-view')?.classList.add('dock-open')
+    }
+
+    #scheduleDockHide() {
+        this.#cancelDockHide()
+        this.#dockHideTimer = setTimeout(() => {
+            this.#dockHideTimer = null
+            if (this.#dockHovering) return
+            document.getElementById('reader-view')?.classList.remove('dock-open')
+        }, 300)
+    }
+
+    #onDockHover(atBottom) {
+        if (atBottom) this.#showDock()
+        else if (!this.#dockHovering) this.#scheduleDockHide()
     }
 
     #onHeaderHover(atTop) {

@@ -323,7 +323,9 @@ export class ContinuousScroller {
             if (e.pointerType === 'touch') return
             const rect = entry.iframe?.getBoundingClientRect()
             if (!rect) return
-            this.#callbacks.onHeaderHover?.(rect.top + e.clientY <= 58)
+            const viewportY = rect.top + e.clientY
+            this.#callbacks.onHeaderHover?.(viewportY <= 58)
+            this.#callbacks.onDockHover?.(viewportY >= window.innerHeight - 64)
         }, { passive: true })
     }
 

@@ -1146,7 +1146,6 @@ a.toc-link:hover {
     position: relative;
     overflow: hidden;
     background: var(--bg);
-    padding-bottom: 46px;
 }
 
 .reader-stage foliate-view {
@@ -1254,12 +1253,12 @@ foliate-view::part(foot) {
     left: 0;
     right: 0;
     bottom: 0;
-    height: 46px;
+    height: 56px;
     z-index: 22;
     display: flex;
     align-items: flex-end;
     justify-content: center;
-    padding: 0;
+    padding: 0 0 8px;
     pointer-events: none;
 }
 
@@ -1270,13 +1269,25 @@ foliate-view::part(foot) {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    background: var(--bg);
-    border-top: 1px solid var(--border);
+    background: var(--surface-elevated);
+    border-top: 1px solid var(--border-strong);
     border-radius: 0;
-    box-shadow: none;
-    opacity: 1;
+    box-shadow: 0 -22px 34px -26px rgba(0, 0, 0, 0.55);
+    opacity: 0;
     transform: none;
+    pointer-events: none;
+    transition: opacity 150ms ease;
+}
+
+.reader-view.dock-open .bottom-dock {
+    opacity: 1;
     pointer-events: auto;
+}
+
+.reader-view.has-selection .bottom-dock,
+.reader-view.is-selecting .bottom-dock {
+    opacity: 0;
+    pointer-events: none;
 }
 
 .dock-top-row {
@@ -1285,16 +1296,16 @@ foliate-view::part(foot) {
     justify-content: space-between;
     gap: 14px;
     margin: 0;
-    min-height: 12px;
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    min-height: 14px;
+    font-size: 12px;
+    letter-spacing: 0.01em;
     color: var(--ink-muted);
     line-height: 1.2;
 }
 
 .dock-chapter {
     color: var(--ink);
+    font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
     overflow: hidden;
@@ -1304,8 +1315,8 @@ foliate-view::part(foot) {
 
 .dock-progress {
     font-family: var(--font-mono);
-    font-size: 9.5px;
-    letter-spacing: 0.04em;
+    font-size: 12px;
+    letter-spacing: 0.01em;
     color: var(--ink-muted);
     white-space: nowrap;
 }
@@ -1338,9 +1349,6 @@ foliate-view::part(foot) {
 }
 .chapter-seg.current {
     background: var(--accent-soft);
-}
-.chapter-seg.past .chapter-seg-fill {
-    opacity: 0.55;
 }
 
 .chapter-seg-fill {
