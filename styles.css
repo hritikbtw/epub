@@ -1720,6 +1720,41 @@ foliate-view::part(foot) {
 }
 .sel-icon svg { width: 16px; height: 16px; }
 
+.sel-more-menu {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 7px);
+    min-width: 190px;
+    padding: 5px;
+    display: flex;
+    flex-direction: column;
+    background: var(--ink);
+    color: var(--bg);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow-lg);
+    z-index: 51;
+}
+.sel-more-menu[hidden] { display: none; }
+.sel-more-menu button {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    white-space: nowrap;
+}
+.sel-more-menu button svg { width: 16px; height: 16px; opacity: 0.8; flex-shrink: 0; }
+.sel-more-menu button:hover { background: rgba(255, 255, 255, 0.14); }
+.sel-more-menu button:hover svg { opacity: 1; }
+
 /* Lookup popover (dictionary / wikipedia / translate) */
 .lookup-popover {
     position: fixed;
