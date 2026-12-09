@@ -1,5 +1,5 @@
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=dockux4'
-import { buildBookCSS, HIGHLIGHT_COLORS, WIDTH_PRESETS } from './themes.js?v=dockux4'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=backfix1'
+import { buildBookCSS, HIGHLIGHT_COLORS, WIDTH_PRESETS } from './themes.js?v=backfix1'
 
 const debounce = (fn, wait = 120) => {
     let t

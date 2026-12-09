@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js?v=dockux4'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=dockux4'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=dockux4'
-import { ContinuousScroller } from './continuous-scroll.js?v=dockux4'
+import '../vendor/foliate-js/view.js?v=backfix1'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=backfix1'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=backfix1'
+import { ContinuousScroller } from './continuous-scroll.js?v=backfix1'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=dockux4'
+} from './themes.js?v=backfix1'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=dockux4'
+} from './db.js?v=backfix1'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=dockux4'
+} from './utils.js?v=backfix1'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -1173,10 +1173,18 @@ export class ReaderController {
         this.#hideAnnotationPopover()
         this.#closeAppearancePopover()
         this.closeDrawer()
-        this.#deactivateContinuousScroll()
+        try {
+            this.#deactivateContinuousScroll()
+        } catch (err) {
+            console.error('Failed to leave continuous scroll:', err)
+        }
         this.#searchToken++
         if (this.view) {
-            this.view.close()
+            try {
+                this.view.close()
+            } catch (err) {
+                console.error('Failed to close book view:', err)
+            }
             this.view.remove()
             this.view = null
         }
@@ -1732,9 +1740,10 @@ export class ReaderController {
         let left = anchorRect.left + anchorRect.width / 2 - popRect.width / 2
         left = Math.max(pad, Math.min(window.innerWidth - popRect.width - pad, left))
 
+        const minTop = 56
         let top = anchorRect.top - popRect.height - 10
-        if (top < 56) top = anchorRect.bottom + 10
-        top = Math.max(pad, Math.min(window.innerHeight - popRect.height - pad, top))
+        if (top < minTop) top = anchorRect.bottom + 10
+        top = Math.max(minTop, Math.min(window.innerHeight - popRect.height - pad, top))
 
         pop.style.left = `${Math.round(left)}px`
         pop.style.top = `${Math.round(top)}px`

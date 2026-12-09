@@ -1,11 +1,11 @@
-import { makeBook } from '../vendor/foliate-js/view.js?v=dockux4'
-import { loadSettings, applyAppTheme, saveSettings, THEMES } from './themes.js?v=dockux4'
-import { getAllBooks, getBook, saveBook, deleteBook } from './db.js?v=dockux4'
-import { LibraryView } from './library.js?v=dockux4'
-import { ReaderController } from './reader.js?v=dockux4'
+import { makeBook } from '../vendor/foliate-js/view.js?v=backfix1'
+import { loadSettings, applyAppTheme, saveSettings, THEMES } from './themes.js?v=backfix1'
+import { getAllBooks, getBook, saveBook, deleteBook } from './db.js?v=backfix1'
+import { LibraryView } from './library.js?v=backfix1'
+import { ReaderController } from './reader.js?v=backfix1'
 import {
     fingerprintFile, formatLanguageMap, formatContributor, getFormatBadge,
-} from './utils.js?v=dockux4'
+} from './utils.js?v=backfix1'
 
 const THEME_ORDER = ['light', 'stone', 'sage', 'nord', 'charcoal', 'obsidian', 'sepia']
 
@@ -230,7 +230,11 @@ class FolioApp {
     }
 
     async showLibrary() {
-        this.reader.close()
+        try {
+            this.reader.close()
+        } catch (err) {
+            console.error('Failed to close reader:', err)
+        }
         document.getElementById('reader-view').hidden = true
         document.getElementById('library-view').hidden = false
         await this.refreshLibrary()
