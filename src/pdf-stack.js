@@ -11,9 +11,25 @@ import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdfdom1'
 // either surface. EPUB books never use this class.
 //
 // Geometry: each page is fit to the column width (the pdfPageWidth preset)
-// times a single zoom multiplier (`zoom`, currently 1; pinch zoom will
-// raise it later without changing the page model). Pages never share a
-// stack-wide scale derived from the widest page.
+// times a single zoom multiplier (`zoom`, 1..5, driven by pinch). Pages
+// never share a stack-wide scale derived from the widest page.
+//
+// Pinch: a PDF.js TouchManager on the stage helps suppress the gestures
+// it knows about, but this class owns the gesture lifecycle itself with
+// capture-phase touch listeners (client-space midpoint/distance,
+// touchend commits, touchcancel cancels) so a commit never depends on
+// the manager alone having seen the two-finger start or not mistaking
+// a cancellation for an end. Movement is previewed with a CSS transform
+// on the visible page boxes and committed once on pinch end, when
+// page/column geometry, focal scroll and canvases are updated together.
+//
+// Sharpness at high zoom: a full-page canvas backing store is capped
+// (PIXEL_CAP below), so past ~3.7x at DPR 1 a 980px-wide page would be
+// upscaled and visibly soft. The visible region is therefore re-rendered
+// into a sharp overlay canvas (#renderSharpClip) on top of the capped
+// base canvas whenever the full page does not fit the cap at the device
+// pixel ratio. Rotated pages and viewports so large that even the
+// visible region exceeds the sharp cap keep the capped rendering.
 //
 // Height stabilization: page 1's dimensions seed every placeholder. The
 // remaining dimensions are discovered in the background with bounded
@@ -29,6 +45,36 @@ const PDF_WIDTH_PRESETS = {
 
 const DISCOVERY_CONCURRENCY = 4
 const FALLBACK_DIMS = { width: 612, height: 792, rotation: 0 }
+
+const ZOOM_MIN = 1
+const ZOOM_MAX = 5
+// Our own dead-band: this PDF.js bundle exposes
+// MIN_TOUCH_DISTANCE_TO_PINCH as an instance getter but reads it as a
+// static inside TouchManager (#onTouchMove), so the built-in guard is
+// `Math.abs(delta) <= undefined` and never fires. Without a replacement,
+// one device pixel of finger jitter starts a pinch. Once crossed, the
+// gesture rebases at the activation distance (the semantics the
+// vendor's incremental pinch callback intends), so activation itself
+// never pops the preview scale. See #updatePinchZoom.
+const PINCH_DEAD_BAND = 8
+// Pages this close to the viewport get the CSS transform preview.
+const PINCH_PREVIEW_MARGIN = 320
+// Full-page canvas backing-store cap (the original Phase 1 limit).
+const PIXEL_CAP = 16_777_216
+// When a full page does not fit PIXEL_CAP at the device pixel ratio,
+// the base canvas is rendered under a smaller cap and the visible
+// region gets a sharp overlay capped here instead, bounding the extra
+// memory of the second canvas.
+const BASE_FALLBACK_CAP = 8_388_608
+const SHARP_PIXEL_CAP = 10_485_760
+// How far past the viewport a sharp clip is rendered, tried in order
+// until the clip fits SHARP_PIXEL_CAP at the desired output scale.
+const SHARP_CLIP_MARGINS = [640, 360, 180, 0]
+// Retention window around the viewport (matches the observer's
+// rootMargin). Rendered pages outside it are unloaded synchronously on
+// zoom commits and debounced scrolls, not whenever the observer's
+// callback happens to run.
+const RETENTION_MARGIN = 1700
 
 const debounce = (fn, wait = 120) => {
     let t
@@ -61,7 +107,8 @@ export class PdfPageStack {
     #view
     #settings
     #callbacks
-    // [{ index, sectionEl, pageEl, canvas, textLayerEl, annotationEl,
+    // [{ index, sectionEl, pageEl, canvas, sharpCanvas, clip, clipCapable,
+    //    clipToken, clipTask, clipRendering, textLayerEl, annotationEl,
     //    overlayer, textLayer, renderTask, dims, rendered, rendering, token,
     //    lastScale }]
     #pages = []
@@ -83,6 +130,13 @@ export class PdfPageStack {
     #lastDpr = 0
     #baseWidth = 0
     #gapPx = 22
+    #touchManager = null
+    #touchAbort = null
+    #pinchStartHandler = null
+    #pinchMoveHandler = null
+    #pinch = null
+    #pinchHoldUntil = 0
+    #zoomBadge = null
 
     constructor(containerEl, view, settings, callbacks) {
         this.#container = containerEl
@@ -99,21 +153,46 @@ export class PdfPageStack {
         return this.#currentCfi
     }
 
-    // Settable zoom multiplier for the future pinch-zoom phase. Phase 1
-    // keeps it at 1 (fit to the pdfPageWidth column); everything below is
-    // expressed in terms of it so zoom can be added without a rewrite.
+    get zoom() {
+        return this.#zoom
+    }
+
+    // Programmatic zoom, used by pinch's commit and available to tests or
+    // future zoom controls. The page fraction under the viewport centre
+    // stays under the centre; min 1 (fit-width) and max 5.
     setZoom(zoom) {
-        const next = Math.max(0.25, zoom || 1)
-        if (next === this.#zoom) return
-        this.#zoom = next
-        this.#applyColumnWidth()
-        this.#relayout()
+        const next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Number(zoom) || 1))
+        if (Math.abs(next - this.#zoom) < 0.001) return
+        // A preview transform would corrupt the focal capture below
+        // (rects are scaled) and double-scale the committed layout.
+        if (this.#pinch) this.#cancelPinch()
+        this.#commitZoom(next, this.#focalAtViewportCenter())
+    }
+
+    // True briefly around a pinch gesture/commit. The reader uses this
+    // to freeze its header auto-hide: committing a zoom sets scrollTop,
+    // which would otherwise hide the header (shifting the stage by the
+    // header height) moments after the fingers lift.
+    isPinchUiHeld() {
+        return Date.now() < this.#pinchHoldUntil
+    }
+
+    #holdPinchUi() {
+        this.#pinchHoldUntil = Date.now() + 1200
     }
 
     async open(startTarget = null) {
         const book = this.#view.book
+        // A fresh surface always starts at fit-width; a previous book's
+        // zoom (or a pinch in flight across a re-open) must not leak in.
+        if (this.#pinch) this.#cancelPinch()
+        this.#zoom = 1
+        this.#zoomBadge = null
         this.#container.classList.add('is-pdf')
         this.#container.replaceChildren()
+        // A previous zoomed session may have left the stage scrolled
+        // sideways; a new surface always starts at fit-width, x = 0.
+        this.#container.scrollLeft = 0
 
         const column = document.createElement('div')
         column.className = 'pdf-stack-column'
@@ -141,13 +220,21 @@ export class PdfPageStack {
             pageEl.dataset.pageIndex = String(index)
             const canvas = document.createElement('canvas')
             canvas.className = 'pdf-canvas'
+            // Sharp visible-region overlay, shown only when the full-page
+            // canvas had to be capped below the device pixel ratio (see
+            // #renderSharpClip). Hidden while (re)rendering so the capped
+            // base canvas underneath shows through instead of a stale or
+            // blank region.
+            const sharpCanvas = document.createElement('canvas')
+            sharpCanvas.className = 'pdf-canvas pdf-canvas-sharp'
+            sharpCanvas.style.visibility = 'hidden'
             const textLayerEl = document.createElement('div')
             textLayerEl.className = 'textLayer'
             const annotationEl = document.createElement('div')
             annotationEl.className = 'annotationLayer'
             const overlayer = new Overlayer()
             overlayer.element.classList.add('pdf-highlight-layer')
-            pageEl.append(canvas, textLayerEl, annotationEl, overlayer.element)
+            pageEl.append(canvas, sharpCanvas, textLayerEl, annotationEl, overlayer.element)
             sectionEl.append(pageEl)
             column.append(sectionEl)
 
@@ -156,6 +243,12 @@ export class PdfPageStack {
                 sectionEl,
                 pageEl,
                 canvas,
+                sharpCanvas,
+                clip: null,
+                clipCapable: false,
+                clipToken: 0,
+                clipTask: null,
+                clipRendering: null,
                 textLayerEl,
                 annotationEl,
                 overlayer,
@@ -204,6 +297,11 @@ export class PdfPageStack {
 
         const reportScroll = debounce(() => {
             if (this.#destroyed || this.#isProgrammaticScroll) return
+            // Free far canvases promptly after fast scrolls and keep the
+            // sharp overlay covering the visible region at high zoom.
+            // Both are no-ops while a pinch preview is transforming.
+            this.#retainNearViewport()
+            this.#ensureSharpClips()
             this.#emitProgressFromScroll()
         }, 90)
         this.#scrollHandler = () => {
@@ -214,6 +312,7 @@ export class PdfPageStack {
         this.#container.addEventListener('scroll', this.#scrollHandler, { passive: true })
 
         this.#bindContainerEvents()
+        this.#bindPinchZoom()
 
         // Position at the resume/TOC target before background discovery
         // starts moving placeholders around.
@@ -262,7 +361,7 @@ export class PdfPageStack {
         const available = Math.max(240, this.#container.clientWidth - pad)
         this.#baseWidth = Math.min(preset, available)
         const width = this.#baseWidth * this.#zoom
-        if (this.#zoom > 1.001) {
+        if (this.#zoom > 1) {
             // A zoomed page is wider than the stage; horizontal scrolling
             // lives on the stage, and the column carries the full width.
             this.#column.style.width = `${Math.round(width)}px`
@@ -300,7 +399,15 @@ export class PdfPageStack {
         return this.#cssSizeFor(entry).height
     }
 
+    #hideSharp(entry) {
+        if (entry.sharpCanvas) entry.sharpCanvas.style.visibility = 'hidden'
+        entry.clip = null
+    }
+
     #applyEntrySize(entry) {
+        // The page box is about to change size; any sharp clip rendered
+        // for the old box would be misaligned until its re-render lands.
+        this.#hideSharp(entry)
         const { width, height, dims } = this.#cssSizeFor(entry)
         entry.pageEl.style.width = `${Math.round(width)}px`
         entry.pageEl.style.height = `${Math.round(height)}px`
@@ -397,8 +504,16 @@ export class PdfPageStack {
         const gapChanged = gap !== this.#gapPx
         this.#gapPx = gap
         if (!width) return
+        // Check for an actual change BEFORE touching any gesture: a
+        // zoom commit claims the new width in advance, so the column's
+        // ResizeObserver (and any no-op relayout) fires during the next
+        // pinch with unchanged metrics and must not cancel it.
         if (Math.abs(width - this.#lastColumnWidth) < 0.5
             && dpr === this.#lastDpr && !gapChanged) return
+        // A real layout change (window resize, preset, sidebar) invalidates
+        // the gesture's client-space snapshot; drop the preview instead of
+        // committing stale focal geometry.
+        if (this.#pinch) this.#cancelPinch()
 
         // Preserve the reading anchor while every height rescales.
         const anchor = this.#positioned ? this.#captureAnchor() : null
@@ -494,6 +609,14 @@ export class PdfPageStack {
         if (entry.rendered && !force) return entry
 
         const token = ++entry.token
+        // Supersede any in-flight sharp-clip render for this entry. Clear
+        // the promise slot too: the cancelled render's finally block is
+        // token-guarded and will not clear it (or a newer one) itself.
+        entry.clipToken++
+        try { entry.clipTask?.cancel() } catch { /* already settled */ }
+        entry.clipTask = null
+        entry.clipRendering = null
+        this.#hideSharp(entry)
         const stale = () => this.#destroyed || entry.token !== token
 
         entry.rendering = (async () => {
@@ -514,8 +637,22 @@ export class PdfPageStack {
                 const viewport = page.getViewport({ scale: cssScale })
                 // Keep HiDPI text sharp without exceeding a safe canvas area.
                 // A fixed 2x cap made 3x phones softer than the old renderer.
-                const pixelCap = Math.sqrt(16_777_216 / Math.max(1, viewport.width * viewport.height))
-                const outputScale = Math.min(devicePixelRatio || 1, 4, pixelCap)
+                const fullArea = Math.max(1, viewport.width * viewport.height)
+                const desiredOutput = Math.min(devicePixelRatio || 1, 4)
+                const pixelCap = Math.sqrt(PIXEL_CAP / fullArea)
+                const fullOutput = Math.min(desiredOutput, pixelCap)
+                // The full page fits the cap at device resolution: render
+                // it there and no sharp overlay is needed. Past that the
+                // capped base would be upscaled soft, so render the base
+                // smaller and cover the visible region with a sharp clip
+                // (unrotated pages only; the offset/clip mapping for
+                // rotated viewports is not the same translation).
+                const clipCapable = fullOutput < desiredOutput - 1e-6
+                    && !(viewport.rotation % 360)
+                const outputScale = clipCapable
+                    ? Math.min(desiredOutput, Math.sqrt(BASE_FALLBACK_CAP / fullArea))
+                    : fullOutput
+                entry.clipCapable = clipCapable
                 const renderViewport = page.getViewport({
                     scale: cssScale * outputScale,
                 })
@@ -536,6 +673,13 @@ export class PdfPageStack {
                 entry.renderTask = task
                 await task.promise
                 if (stale()) return entry
+
+                if (clipCapable) {
+                    await this.#renderSharpClip(entry, page, cssScale, token)
+                    if (stale()) return entry
+                } else {
+                    this.#hideSharp(entry)
+                }
 
                 const pdfjsLib = globalThis.pdfjsLib
                 entry.textLayerEl.replaceChildren()
@@ -589,7 +733,171 @@ export class PdfPageStack {
         return entry.rendering
     }
 
+    // Page-local rectangle (CSS px) to render sharply: the viewport
+    // expanded by the largest margin whose backing store fits
+    // SHARP_PIXEL_CAP at the desired output scale. Falls back to the
+    // bare viewport intersection (with a reduced scale if even that
+    // exceeds the cap) rather than no clip at all.
+    #desiredClip(entry, desiredOutput) {
+        const container = this.#container
+        const pageRect = entry.pageEl.getBoundingClientRect()
+        const contRect = container.getBoundingClientRect()
+        const cssW = entry.pageEl.clientWidth
+        const cssH = entry.pageEl.clientHeight
+        if (!cssW || !cssH || !pageRect.width || !pageRect.height) return null
+        const clampX = x => Math.max(0, Math.min(cssW, x))
+        const clampY = y => Math.max(0, Math.min(cssH, y))
+        let bare = null
+        for (const margin of SHARP_CLIP_MARGINS) {
+            const x0 = Math.floor(clampX(contRect.left - margin - pageRect.left))
+            const x1 = Math.ceil(clampX(contRect.right + margin - pageRect.left))
+            const y0 = Math.floor(clampY(contRect.top - margin - pageRect.top))
+            const y1 = Math.ceil(clampY(contRect.bottom + margin - pageRect.top))
+            const w = x1 - x0
+            const h = y1 - y0
+            if (w <= 0 || h <= 0) return null
+            const clip = { x: x0, y: y0, w, h, margin, outScale: desiredOutput }
+            if (margin === 0) bare = clip
+            if (w * h * desiredOutput * desiredOutput <= SHARP_PIXEL_CAP) return clip
+        }
+        if (bare) {
+            bare.outScale = Math.min(desiredOutput,
+                Math.sqrt(SHARP_PIXEL_CAP / Math.max(1, bare.w * bare.h)))
+        }
+        return bare
+    }
+
+    // Render the visible region of an unrotated page into the sharp
+    // overlay canvas at full output scale, via a viewport offset by the
+    // clip origin. Pixel-identical to the corresponding region of a
+    // full-page render (verified against PDF.js in-browser test).
+    #renderSharpClip(entry, page, cssScale, mainToken = null) {
+        if (entry.clipRendering) return entry.clipRendering
+        if (this.#destroyed || this.#pinch?.previewing) return Promise.resolve(null)
+        const desiredOutput = Math.min(devicePixelRatio || 1, 4)
+        const clip = this.#desiredClip(entry, desiredOutput)
+        if (!clip) {
+            this.#hideSharp(entry)
+            return Promise.resolve(null)
+        }
+        const clipToken = ++entry.clipToken
+        const tokenAtStart = mainToken ?? entry.token
+        const stale = () => this.#destroyed
+            || entry.clipToken !== clipToken || entry.token !== tokenAtStart
+        const canvas = entry.sharpCanvas
+        entry.clipRendering = (async () => {
+            try {
+                canvas.width = Math.max(1, Math.ceil(clip.w * clip.outScale))
+                canvas.height = Math.max(1, Math.ceil(clip.h * clip.outScale))
+                canvas.style.left = `${clip.x}px`
+                canvas.style.top = `${clip.y}px`
+                canvas.style.width = `${clip.w}px`
+                canvas.style.height = `${clip.h}px`
+                canvas.style.visibility = 'hidden'
+                const renderViewport = page.getViewport({
+                    scale: cssScale * clip.outScale,
+                    offsetX: -clip.x * clip.outScale,
+                    offsetY: -clip.y * clip.outScale,
+                })
+                const task = page.render({
+                    canvasContext: canvas.getContext('2d'), viewport: renderViewport,
+                })
+                entry.clipTask = task
+                await task.promise
+                if (stale()) return null
+                entry.clip = clip
+                canvas.style.visibility = 'visible'
+                return clip
+            } catch (err) {
+                if (!stale()) {
+                    console.warn(`PDF sharp render failed for page ${entry.index + 1}`, err)
+                }
+                return null
+            } finally {
+                if (entry.clipToken === clipToken) {
+                    entry.clipRendering = null
+                    entry.clipTask = null
+                }
+            }
+        })()
+        return entry.clipRendering
+    }
+
+    // Keep sharp clips covering the visible region as the reader pans
+    // inside a zoomed page. A clip is refreshed when the visible part
+    // of the page comes within half its render margin of the clip edge
+    // (or has no clip yet); the capped base canvas shows underneath
+    // while the refresh renders.
+    #ensureSharpClips() {
+        if (this.#destroyed || !this.#pages.length || this.#pinch?.previewing) return
+        const contRect = this.#container.getBoundingClientRect()
+        for (const entry of this.#pages) {
+            if (!entry.rendered || entry.rendering || entry.clipRendering
+                || !entry.clipCapable || !entry.dims) continue
+            const pageRect = entry.pageEl.getBoundingClientRect()
+            if (!pageRect.width || !pageRect.height) continue
+            const cssW = entry.pageEl.clientWidth
+            const cssH = entry.pageEl.clientHeight
+            const vx0 = Math.max(0, contRect.left - pageRect.left)
+            const vy0 = Math.max(0, contRect.top - pageRect.top)
+            const vx1 = Math.min(cssW, contRect.right - pageRect.left)
+            const vy1 = Math.min(cssH, contRect.bottom - pageRect.top)
+            if (vx1 <= vx0 || vy1 <= vy0) continue
+            const clip = entry.clip
+            const inset = clip ? Math.min(200, clip.margin * 0.5) : 0
+            const needs = !clip
+                || vx0 < clip.x + inset || vy0 < clip.y + inset
+                || vx1 > clip.x + clip.w - inset || vy1 > clip.y + clip.h - inset
+            if (!needs) continue
+            const cssScale = cssW / entry.dims.width
+            this.#renderSharpClipForEntry(entry, cssScale).catch(() => {})
+        }
+    }
+
+    async #renderSharpClipForEntry(entry, cssScale) {
+        if (this.#destroyed || entry.rendering || entry.clipRendering) return
+        const page = await this.#view.book.getPage(entry.index)
+        if (this.#destroyed || entry.rendering || entry.clipRendering
+            || !entry.rendered) return
+        await this.#renderSharpClip(entry, page, cssScale)
+    }
+
+    // Unload rendered pages outside the retention window and return the
+    // retained entries. Synchronous (unlike waiting for the observer's
+    // next callback after a jump), and a no-op mid-pinch-preview where
+    // rects are transformed.
+    #retainNearViewport() {
+        const retained = new Set()
+        if (this.#destroyed || !this.#pages.length || this.#pinch?.previewing) {
+            for (const entry of this.#pages) retained.add(entry)
+            return retained
+        }
+        const container = this.#container
+        const topLimit = container.scrollTop - RETENTION_MARGIN
+        const bottomLimit = container.scrollTop + container.clientHeight + RETENTION_MARGIN
+        for (const entry of this.#pages) {
+            const top = this.#entryTop(entry)
+            const height = Math.max(1, this.#cssHeight(entry))
+            if (top + height < topLimit || top > bottomLimit) {
+                this.#unloadPage(entry)
+            } else {
+                retained.add(entry)
+            }
+        }
+        return retained
+    }
+
     #unloadPage(entry) {
+        entry.clipToken++
+        try { entry.clipTask?.cancel() } catch { /* already settled */ }
+        entry.clipTask = null
+        entry.clipRendering = null
+        entry.clipCapable = false
+        this.#hideSharp(entry)
+        if (entry.sharpCanvas) {
+            entry.sharpCanvas.width = 0
+            entry.sharpCanvas.height = 0
+        }
         if (!entry.rendered && !entry.rendering) return
         entry.token++
         try { entry.renderTask?.cancel() } catch { /* already settled */ }
@@ -811,6 +1119,11 @@ export class PdfPageStack {
         // destinations route through the linkService goToDestination
         // (whose onclick returns false), and `#page=` hashes jump.
         this.#clickHandler = e => {
+            // The zoom badge handles its own clicks (reset zoom); do not
+            // also treat them as page clicks that dismiss popovers. Its
+            // click handler is on the badge itself (bubble), this
+            // capture-phase guard runs first.
+            if (e.target.closest?.('.pdf-zoom-badge')) return
             const a = e.target.closest?.('a[href]')
             if (a && a.closest('.pdf-page')) {
                 e.preventDefault()
@@ -848,6 +1161,435 @@ export class PdfPageStack {
         // NOTE: no keydown forwarding here. Page events are in the main
         // document, so ReaderController's document keydown listener (and
         // its continuous-scroll handling) already receives them.
+    }
+
+    #bindPinchZoom() {
+        const container = this.#container
+        this.#touchAbort = new AbortController()
+        const { signal } = this.#touchAbort
+        this.#createZoomBadge()
+
+        // Capture phase on purpose: this runs before TouchManager's own
+        // bubble-phase touchstart. Its pinch origin is a screen-space
+        // midpoint, which is not the same coordinate space as the page
+        // boxes; all focal math here is client-space from the start.
+        // These listeners also own the lifecycle end points: TouchManager
+        // routes touchcancel into the same callback as touchend, so
+        // relying on it alone would COMMIT a cancelled gesture (browser
+        // takeover, palm rejection) instead of dropping its preview, and
+        // a gesture it never saw start would leave the preview stuck.
+        this.#pinchStartHandler = e => {
+            if (this.#destroyed) return
+            if (e.touches.length > 2) {
+                // A third finger invalidates the two-finger snapshot;
+                // drop the preview rather than resuming it stale when
+                // the count falls back to two.
+                if (this.#pinch) this.#cancelPinch()
+                return
+            }
+            if (e.touches.length !== 2) return
+            this.#snapshotPinch(e.touches)
+        }
+        this.#pinchMoveHandler = e => {
+            const pinch = this.#pinch
+            if (!pinch || this.#destroyed) return
+            if (e.touches.length > 2) {
+                this.#cancelPinch()
+                return
+            }
+            if (e.touches.length !== 2) return
+            const [a, b] = e.touches
+            const distance = Math.hypot(
+                b.clientX - a.clientX, b.clientY - a.clientY)
+            pinch.currentDistance = distance
+            pinch.currentClientX = (a.clientX + b.clientX) / 2
+            pinch.currentClientY = (a.clientY + b.clientY) / 2
+            this.#updatePinchZoom(distance, pinch.currentClientX, pinch.currentClientY)
+        }
+        container.addEventListener('touchstart', this.#pinchStartHandler, {
+            capture: true, passive: true, signal,
+        })
+        container.addEventListener('touchmove', this.#pinchMoveHandler, {
+            capture: true, passive: true, signal,
+        })
+        // Capture touchend/touchcancel run before TouchManager's bubble
+        // handlers, whose #endPinch call then finds no pinch state and
+        // no-ops; the first caller wins exactly once.
+        container.addEventListener('touchend', e => {
+            if (!this.#pinch || this.#destroyed) return
+            if (e.touches.length >= 2) return
+            this.#endPinch()
+        }, { capture: true, passive: true, signal })
+        container.addEventListener('touchcancel', () => {
+            if (!this.#pinch || this.#destroyed) return
+            this.#cancelPinch()
+        }, { capture: true, passive: true, signal })
+        // Losing the window/tab mid-gesture must not strand the preview.
+        window.addEventListener('blur', () => {
+            if (this.#pinch) this.#cancelPinch()
+        }, { signal })
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden && this.#pinch) this.#cancelPinch()
+        }, { signal })
+
+        const TouchManager = globalThis.pdfjsLib?.TouchManager
+        if (!TouchManager) return
+        try {
+            this.#touchManager = new TouchManager({
+                container,
+                isPinchingDisabled: () => this.#destroyed,
+                // The manager only helps stop native two-finger gestures
+                // (its capture pointer handlers) and acts as a movement
+                // safety net; end/cancel are owned by the listeners above.
+                onPinching: () => this.#onTouchManagerPinching(),
+                onPinchEnd: () => this.#endPinch(),
+                signal,
+            })
+        } catch (err) {
+            // Our own listeners above still drive the gesture (the stage
+            // CSS touch-action already excludes native pinch-zoom), so a
+            // manager failure degrades suppression only, not the zoom.
+            console.warn('PDF TouchManager unavailable; pinch via touch listeners', err)
+            this.#touchManager = null
+        }
+    }
+
+    #createZoomBadge() {
+        if (this.#zoomBadge?.isConnected) return
+        const badge = document.createElement('button')
+        badge.type = 'button'
+        badge.className = 'pdf-zoom-badge'
+        badge.hidden = true
+        badge.title = 'Reset zoom'
+        badge.setAttribute('aria-label', 'Reset zoom to fit width')
+        badge.addEventListener('click', e => {
+            e.preventDefault()
+            if (!this.#destroyed) this.setZoom(1)
+        })
+        this.#container.append(badge)
+        this.#zoomBadge = badge
+        this.#updateZoomBadge()
+    }
+
+    #updateZoomBadge(zoomOverride = null) {
+        const badge = this.#zoomBadge
+        if (!badge?.isConnected) return
+        const zoom = zoomOverride ?? this.#zoom
+        badge.textContent = `${Math.round(zoom * 100)}%`
+        badge.hidden = !(zoom > 1.001 || this.#pinch?.previewing)
+    }
+
+    #snapshotPinch(touches) {
+        if (this.#pinch) this.#clearPinchPreview(this.#pinch)
+        const [a, b] = touches
+        const clientX = (a.clientX + b.clientX) / 2
+        const clientY = (a.clientY + b.clientY) / 2
+        const distance = Math.hypot(
+            b.clientX - a.clientX, b.clientY - a.clientY) || 1
+        const focal = this.#captureFocal(clientX, clientY)
+        if (!focal) return
+        this.#holdPinchUi()
+        this.#pinch = {
+            // Anchor midpoint: where fx/fy were captured. May be rebased
+            // once, at dead-band activation (see #updatePinchZoom).
+            clientX,
+            clientY,
+            currentClientX: clientX,
+            currentClientY: clientY,
+            startDistance: distance,
+            currentDistance: distance,
+            startZoom: this.#zoom,
+            targetZoom: this.#zoom,
+            previewScale: 1,
+            previewDx: 0,
+            previewDy: 0,
+            active: false,
+            previewing: false,
+            index: focal.index,
+            fx: focal.fx,
+            fy: focal.fy,
+            anchorY: focal.anchorY,
+            pages: focal.pages,
+        }
+    }
+
+    // Client-space capture of the page under a point, its page-relative
+    // fractions (fx, fy), and the near-viewport pages that will carry the
+    // transform preview. Read-only; called once per gesture.
+    #captureFocal(clientX, clientY) {
+        const container = this.#container
+        if (!container || !this.#pages.length) return null
+        const contRect = container.getBoundingClientRect()
+        const pages = []
+        let focal = null
+        let bestDistance = Infinity
+
+        for (const entry of this.#pages) {
+            const rect = entry.pageEl.getBoundingClientRect()
+            if (!rect.width || !rect.height) continue
+            if (rect.bottom > contRect.top - PINCH_PREVIEW_MARGIN
+                && rect.top < contRect.bottom + PINCH_PREVIEW_MARGIN) {
+                pages.push({
+                    entry,
+                    // Transform origin is the focal point in page-local
+                    // coordinates, so every previewed page scales around
+                    // the same on-screen point.
+                    originX: clientX - rect.left,
+                    originY: clientY - rect.top,
+                })
+            }
+            const dx = clientX < rect.left ? rect.left - clientX
+                : clientX > rect.right ? clientX - rect.right : 0
+            const dy = clientY < rect.top ? rect.top - clientY
+                : clientY > rect.bottom ? clientY - rect.bottom : 0
+            const distance = dx * dx + dy * dy
+            if (distance < bestDistance) {
+                bestDistance = distance
+                const rawY = clientY - rect.top
+                focal = {
+                    index: entry.index,
+                    fx: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+                    fy: Math.max(0, Math.min(1, rawY / rect.height)),
+                    // Midpoint in a page gap: keep a fixed pixel distance
+                    // from the nearest page edge (gaps do not scale with
+                    // zoom) instead of snapping the page edge to it.
+                    anchorY: rawY < 0
+                        ? { side: 'before', gap: rawY }
+                        : rawY > rect.height
+                            ? { side: 'after', gap: rawY - rect.height }
+                            : null,
+                }
+            }
+        }
+        return focal
+            ? {
+                clientX, clientY, index: focal.index, fx: focal.fx, fy: focal.fy,
+                anchorY: focal.anchorY, pages,
+            }
+            : null
+    }
+
+    #onTouchManagerPinching() {
+        const pinch = this.#pinch
+        if (!pinch || this.#destroyed) return
+        // Normally the capture touchmove has already applied this exact
+        // distance; calling again is an idempotent safety net for browsers
+        // that do not deliver the capture listener first.
+        if (pinch.currentDistance != null) {
+            this.#updatePinchZoom(pinch.currentDistance,
+                pinch.currentClientX, pinch.currentClientY)
+        }
+    }
+
+    #updatePinchZoom(distance, midX = null, midY = null) {
+        const pinch = this.#pinch
+        if (!pinch || this.#destroyed) return
+        if (midX != null && midY != null) {
+            pinch.currentClientX = midX
+            pinch.currentClientY = midY
+        }
+        // Dead-band measured in client pixels from the gesture's initial
+        // finger separation, replacing the broken PDF.js guard. Past the
+        // band the gesture rebases at the activation distance: scale is
+        // measured from there, so crossing the threshold starts at
+        // exactly scale 1 (no pop) and the mapping stays monotonic and
+        // reversible across gestures, like PDF.js's own incremental
+        // pinch (each move multiplies distance/previousDistance, which
+        // telescopes to distance/activationDistance).
+        const delta = distance - pinch.startDistance
+        if (!pinch.active) {
+            if (Math.abs(delta) < PINCH_DEAD_BAND) return
+            pinch.active = true
+            pinch.startDistance = distance
+            // Rebase the focal anchor at the midpoint the fingers have
+            // actually reached: any drift before activation (two-finger
+            // pan while jittering inside the band) must not become a
+            // preview jump, and fx/fy must describe that midpoint.
+            if (midX != null && midY != null) {
+                const focal = this.#captureFocal(midX, midY)
+                if (focal) {
+                    pinch.clientX = midX
+                    pinch.clientY = midY
+                    pinch.index = focal.index
+                    pinch.fx = focal.fx
+                    pinch.fy = focal.fy
+                    pinch.anchorY = focal.anchorY
+                    pinch.pages = focal.pages
+                }
+            }
+        }
+        const target = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX,
+            pinch.startZoom * distance / pinch.startDistance))
+        pinch.targetZoom = target
+
+        const scale = target / pinch.startZoom
+        // Midpoint drift during the gesture pans the preview with the
+        // fingers: translate by the drift from the anchor, applied
+        // outside the scale (transform-origin is the anchor point).
+        const dx = (pinch.currentClientX ?? pinch.clientX) - pinch.clientX
+        const dy = (pinch.currentClientY ?? pinch.clientY) - pinch.clientY
+        const scaleChanged = Math.abs(scale - pinch.previewScale) >= 0.001
+        const driftChanged = Math.abs(dx - pinch.previewDx) >= 0.5
+            || Math.abs(dy - pinch.previewDy) >= 0.5
+        if (!scaleChanged && !driftChanged && pinch.previewing) {
+            this.#updateZoomBadge(target)
+            return
+        }
+        pinch.previewScale = scale
+        pinch.previewDx = dx
+        pinch.previewDy = dy
+        this.#updateZoomBadge(target)
+
+        if (!pinch.previewing) {
+            pinch.previewing = true
+            this.#container.classList.add('is-pinching')
+            for (const item of pinch.pages) {
+                const style = item.entry.pageEl.style
+                style.transformOrigin = `${item.originX}px ${item.originY}px`
+                style.willChange = 'transform'
+            }
+        }
+        const transform = (Math.abs(dx) >= 0.01 || Math.abs(dy) >= 0.01)
+            ? `translate(${dx}px, ${dy}px) scale(${scale})`
+            : `scale(${scale})`
+        // Transform the inner page box, not the observed <section>: the
+        // section keeps its layout height so IntersectionObserver does not
+        // cycle renders/unloads on every pinch move.
+        for (const item of pinch.pages) {
+            item.entry.pageEl.style.transform = transform
+        }
+    }
+
+    #clearPinchPreview(pinch) {
+        if (!pinch) return
+        for (const item of pinch.pages) {
+            const style = item.entry.pageEl.style
+            style.transform = ''
+            style.transformOrigin = ''
+            style.willChange = ''
+        }
+        this.#container.classList.remove('is-pinching')
+    }
+
+    #cancelPinch() {
+        const pinch = this.#pinch
+        this.#pinch = null
+        this.#clearPinchPreview(pinch)
+        this.#holdPinchUi()
+        this.#updateZoomBadge()
+    }
+
+    #endPinch() {
+        const pinch = this.#pinch
+        if (!pinch) return
+        this.#pinch = null
+        this.#clearPinchPreview(pinch)
+        this.#holdPinchUi()
+        this.#updateZoomBadge(pinch.targetZoom)
+        if (!pinch.active || !pinch.previewing) {
+            this.#updateZoomBadge()
+            return
+        }
+        if (Math.abs(pinch.targetZoom - this.#zoom) < 0.001) {
+            this.#updateZoomBadge()
+            return
+        }
+        // Commit under the fingers' CURRENT midpoint: fx/fy describe the
+        // page point captured at the anchor, and placing that same point
+        // under the drifted midpoint keeps it under the fingers.
+        const focal = {
+            ...pinch,
+            clientX: pinch.currentClientX ?? pinch.clientX,
+            clientY: pinch.currentClientY ?? pinch.clientY,
+        }
+        this.#commitZoom(pinch.targetZoom, focal)
+    }
+
+    #focalAtViewportCenter() {
+        if (!this.#pages.length) return null
+        const rect = this.#container.getBoundingClientRect()
+        return this.#captureFocal(
+            rect.left + rect.width / 2, rect.top + rect.height / 2)
+    }
+
+    // Apply a committed zoom in one synchronous geometry pass. Doing it
+    // only on pinch end means touchmove never touches a canvas, and the
+    // captured page fraction is put back under the same client point so
+    // the content does not jump while every page height rescales.
+    #commitZoom(nextZoom, focal = null) {
+        if (this.#destroyed || !this.#column || !this.#pages.length) return
+        const target = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, nextZoom))
+        if (Math.abs(target - this.#zoom) < 0.001) {
+            this.#updateZoomBadge()
+            return
+        }
+        const container = this.#container
+        // The scroll changes below must not trigger the reader's header
+        // auto-hide (and its 48px stage shift) right after the gesture.
+        this.#holdPinchUi()
+
+        this.#zoom = target
+        this.#applyColumnWidth()
+        const width = this.#column.clientWidth
+        if (!width) return
+        // The column's ResizeObserver will fire for this width change.
+        // Claim the new metrics now so #relayout does not add a second,
+        // top-of-viewport anchor restoration on top of the focal scroll.
+        this.#lastColumnWidth = width
+        this.#lastDpr = devicePixelRatio || 1
+        this.#gapPx = this.#measureGap()
+        for (const entry of this.#pages) this.#applyEntrySize(entry)
+
+        if (focal) {
+            const entry = this.#pages[focal.index]
+            if (entry) {
+                const contRect = container.getBoundingClientRect()
+                const rect = entry.pageEl.getBoundingClientRect()
+                // Content-space position, then place `fy`/`fx` of the
+                // focal page back under the captured client point.
+                const contentTop = rect.top - contRect.top + container.scrollTop
+                const contentLeft = rect.left - contRect.left + container.scrollLeft
+                // Inside a page, the captured fraction scales with the
+                // page; in a gap, the remaining pixel distance to the
+                // nearest edge is preserved.
+                const anchor = focal.anchorY
+                const offsetY = anchor
+                    ? (anchor.side === 'before' ? anchor.gap : rect.height + anchor.gap)
+                    : focal.fy * rect.height
+                const top = contentTop + offsetY - (focal.clientY - contRect.top)
+                const left = contentLeft + focal.fx * rect.width
+                    - (focal.clientX - contRect.left)
+                // Known limitation (accepted): when the zoomed page is
+                // still narrower than the stage (e.g. 1.2x on a wide
+                // stage) there is no horizontal scroll range and the
+                // centered page cannot move sideways, so an off-center
+                // fx clamps here instead of staying under the fingers.
+                // Vertical focal (fy) is preserved in that range; fx is
+                // preserved whenever the zoomed page overflows the stage.
+                container.scrollTop = Math.max(0, top)
+                container.scrollLeft = Math.max(0, left)
+            }
+        }
+
+        // Pages far from the new viewport are unloaded NOW (not whenever
+        // the observer next runs), so a large jump does not leave stale
+        // canvases lingering at the old scale. Of the retained pages,
+        // re-render those already painted or about to be visible at the
+        // new zoom; the observer keeps owning the rest.
+        const retained = this.#retainNearViewport()
+        const viewTop = container.scrollTop - PINCH_PREVIEW_MARGIN
+        const viewBottom = container.scrollTop + container.clientHeight
+            + PINCH_PREVIEW_MARGIN
+        for (const entry of retained) {
+            const top = this.#entryTop(entry)
+            const height = this.#cssHeight(entry)
+            if (entry.rendered || entry.rendering
+                || (top + height > viewTop && top < viewBottom)) {
+                this.#renderPage(entry, { force: true }).catch(() => {})
+            }
+        }
+        this.#updateZoomBadge()
+        this.#emitProgressFromScroll()
     }
 
     updateStyles(settings) {
@@ -942,6 +1684,16 @@ export class PdfPageStack {
 
     destroy() {
         this.#destroyed = true
+        const pinch = this.#pinch
+        this.#pinch = null
+        this.#clearPinchPreview(pinch)
+        this.#container.classList.remove('is-pinching')
+        this.#touchManager?.destroy()
+        this.#touchManager = null
+        this.#touchAbort?.abort()
+        this.#touchAbort = null
+        this.#pinchStartHandler = null
+        this.#pinchMoveHandler = null
         this.#observer?.disconnect()
         this.#observer = null
         this.#resizeObs?.disconnect()
@@ -969,11 +1721,14 @@ export class PdfPageStack {
         }
         for (const entry of this.#pages) {
             entry.token++
+            entry.clipToken++
             try { entry.renderTask?.cancel() } catch { /* already settled */ }
+            try { entry.clipTask?.cancel() } catch { /* already settled */ }
             try { entry.textLayer?.cancel() } catch { /* already settled */ }
         }
         this.#pages = []
         this.#column = null
+        this.#zoomBadge = null
         this.#container.replaceChildren()
     }
 }

@@ -2,7 +2,7 @@ import '../vendor/foliate-js/view.js?v=pdfdom1'
 import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdfdom1'
 import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=pdfdom1'
 import { ContinuousScroller } from './continuous-scroll.js?v=pdfdom1'
-import { PdfPageStack } from './pdf-stack.js?v=pdfdom1'
+import { PdfPageStack } from './pdf-stack.js?v=pdfdom3'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
@@ -569,6 +569,11 @@ export class ReaderController {
             const top = contEl.scrollTop
             const delta = top - this.#lastScrollTop
             this.#lastScrollTop = top
+            // A PDF pinch commit rewrites scrollTop/scrollLeft; hiding
+            // the header in response would shift the stage under the
+            // reader's fingers. PdfPageStack holds this off briefly
+            // around the gesture (no-op for the EPUB surface).
+            if (this.surface?.isPinchUiHeld?.()) return
             if (Math.abs(delta) < 4) return
             if (top <= 4) {
                 this.#headerAutoHidden = false
@@ -2521,6 +2526,13 @@ export class ReaderController {
             this.#headerHideTimer = null
             if (!this.#headerAutoHidden || this.#headerHovering) return
             if (this.#readerUiOpen()) return
+            // Freeze the auto-hide while a pinch (or its commit) is in
+            // flight; retry after the hold expires instead of dropping
+            // the pending hide entirely.
+            if (this.surface?.isPinchUiHeld?.()) {
+                this.#scheduleHeaderHide()
+                return
+            }
             this.#setFocusMode(true)
         }, 650)
     }

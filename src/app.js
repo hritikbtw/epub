@@ -2,7 +2,7 @@ import { makeBook } from '../vendor/foliate-js/view.js?v=pdfdom1'
 import { loadSettings, applyAppTheme, saveSettings, THEMES } from './themes.js?v=pdfdom1'
 import { getAllBooks, getBook, saveBook, deleteBook } from './db.js?v=pdfdom1'
 import { LibraryView } from './library.js?v=pdfdom1'
-import { ReaderController } from './reader.js?v=pdfdom1'
+import { ReaderController } from './reader.js?v=pdfdom3'
 import {
     fingerprintFile, formatLanguageMap, formatContributor, getFormatBadge,
 } from './utils.js?v=pdfdom1'
