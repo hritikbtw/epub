@@ -1,5 +1,5 @@
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=ui2'
-import { buildBookCSS, HIGHLIGHT_COLORS, WIDTH_PRESETS } from './themes.js?v=ui2'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdfdom1'
+import { buildBookCSS, HIGHLIGHT_COLORS, WIDTH_PRESETS } from './themes.js?v=pdfdom1'
 
 const PDF_WIDTH_PRESETS = {
     narrow: '720px',

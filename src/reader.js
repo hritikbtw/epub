@@ -1,17 +1,18 @@
-import '../vendor/foliate-js/view.js?v=ui2'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=ui2'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=ui2'
-import { ContinuousScroller } from './continuous-scroll.js?v=ui2'
+import '../vendor/foliate-js/view.js?v=pdfdom1'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdfdom1'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=pdfdom1'
+import { ContinuousScroller } from './continuous-scroll.js?v=pdfdom1'
+import { PdfPageStack } from './pdf-stack.js?v=pdfdom1'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=ui2'
+} from './themes.js?v=pdfdom1'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=ui2'
+} from './db.js?v=pdfdom1'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=ui2'
+} from './utils.js?v=pdfdom1'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -36,7 +37,11 @@ const isBareChapterNumber = label => {
 
 export class ReaderController {
     view = null
-    scroller = null
+    surface = null
+    // Alias: the active surface is a ContinuousScroller for EPUBs and a
+    // PdfPageStack for PDFs; older callers used the name `scroller`.
+    get scroller() { return this.surface }
+    set scroller(v) { this.surface = v }
     bookRecord = null
     settings
     #callbacks
@@ -93,7 +98,7 @@ export class ReaderController {
     }
 
     get isContinuousMode() {
-        if (!this.scroller) return false
+        if (!this.surface) return false
         // PDFs always read as a continuous vertical stack of single pages.
         if (this.view?.book?.isPDF) return true
         return this.settings.layout === 'scrolled' && !this.view?.isFixedLayout
@@ -443,7 +448,7 @@ export class ReaderController {
             // Page width is the only PDF reading setting: it re-renders each
             // page at the new CSS width (the ResizeObserver handles that).
             // Typography, layout, and justify controls are hidden in PDF mode.
-            this.scroller?.updateStyles(this.settings)
+            this.surface?.updateStyles(this.settings)
             return
         }
 
@@ -451,17 +456,17 @@ export class ReaderController {
             const layoutChanged = patch.layout && patch.layout !== prevLayout
             const wantContinuous = this.settings.layout === 'scrolled'
 
-            if (layoutChanged && wantContinuous && !this.scroller) {
+            if (layoutChanged && wantContinuous && !this.surface) {
                 this.#restoringLocation = true
                 try {
-                    await this.#activateContinuousScroll(this.#currentLocation?.cfi || this.#currentLocation?.fraction || 0)
+                    await this.#activateSurface(this.#currentLocation?.cfi || this.#currentLocation?.fraction || 0)
                 } finally {
                     this.#restoringLocation = false
                     this.#persistProgress().catch(() => {})
                 }
-            } else if (layoutChanged && !wantContinuous && this.scroller) {
-                const resumeTarget = this.scroller.currentCfi || this.scroller.currentBookIndex
-                this.#deactivateContinuousScroll()
+            } else if (layoutChanged && !wantContinuous && this.surface) {
+                const resumeTarget = this.surface.currentCfi || this.surface.currentBookIndex
+                this.#deactivateSurface()
                 this.#applyPaginatorStyles()
                 this.#restoringLocation = true
                 try {
@@ -471,7 +476,7 @@ export class ReaderController {
                     this.#persistProgress().catch(() => {})
                 }
             } else if (this.isContinuousMode) {
-                this.scroller.updateStyles(this.settings)
+                this.surface.updateStyles(this.settings)
             } else {
                 this.#applyPaginatorStyles()
             }
@@ -502,7 +507,7 @@ export class ReaderController {
         this.#updateRunningMarginals()
     }
 
-    async #activateContinuousScroll(startTarget) {
+    async #activateSurface(startTarget) {
         if (!this.view || (this.view.isFixedLayout && !this.view.book?.isPDF)) return
         const contEl = document.getElementById('continuous-stage')
         if (!contEl) return
@@ -512,8 +517,11 @@ export class ReaderController {
         contEl.classList.toggle('is-pdf', !!this.view.book?.isPDF)
         document.getElementById('reader-view')?.classList.add('is-scrolled')
 
-        this.scroller?.destroy()
-        this.scroller = new ContinuousScroller(contEl, this.view, this.settings, {
+        this.surface?.destroy()
+        // One scroll container, two surfaces: PDFs get the first-class
+        // main-DOM page stack; EPUBs keep the iframe ContinuousScroller.
+        const SurfaceClass = this.view.book?.isPDF ? PdfPageStack : ContinuousScroller
+        this.surface = new SurfaceClass(contEl, this.view, this.settings, {
             onRelocate: detail => this.#onRelocate(detail),
             onSectionReady: bookIndex => this.#drawHighlightsForContinuous(bookIndex),
             onSelection: sel => {
@@ -553,7 +561,7 @@ export class ReaderController {
             onKeydown: e => this.#onKeydown(e),
         })
 
-        await this.scroller.open(startTarget)
+        await this.surface.open(startTarget)
 
         this.#headerScrollCleanup?.()
         this.#lastScrollTop = contEl.scrollTop
@@ -580,9 +588,9 @@ export class ReaderController {
         this.#headerScrollCleanup = () => contEl.removeEventListener('scroll', onHeaderScroll)
     }
 
-    #deactivateContinuousScroll() {
-        this.scroller?.destroy()
-        this.scroller = null
+    #deactivateSurface() {
+        this.surface?.destroy()
+        this.surface = null
         this.#headerScrollCleanup?.()
         this.#headerScrollCleanup = null
         const contEl = document.getElementById('continuous-stage')
@@ -595,17 +603,17 @@ export class ReaderController {
     }
 
     #drawHighlightsForContinuous() {
-        if (!this.scroller) return
+        if (!this.surface) return
         for (const ann of this.#annotations) {
             if (ann.type === 'highlight' && ann.cfi) {
-                this.scroller.addAnnotation(ann)
+                this.surface.addAnnotation(ann)
             }
         }
     }
 
     async #navigateTo(target) {
         if (this.isContinuousMode) {
-            await this.scroller.goTo(target, false)
+            await this.surface.goTo(target, false)
         } else {
             await this.view?.goTo(target)
         }
@@ -613,7 +621,7 @@ export class ReaderController {
 
     async #goToFraction(frac) {
         if (this.isContinuousMode) {
-            await this.scroller.goToFraction(frac)
+            await this.surface.goToFraction(frac)
         } else {
             await this.view?.goToFraction(frac)
         }
@@ -723,7 +731,15 @@ export class ReaderController {
         try {
             const end = sel.doc.createRange()
             end.setStart(sel.range.startContainer, sel.range.startOffset)
-            end.setEnd(sel.doc.body, sel.doc.body.childNodes.length)
+            // PDFs live in the main document: "read from here" stops at
+            // the end of the page instead of swallowing the app chrome.
+            // EPUB selections are in iframe documents and keep body scope.
+            const startEl = sel.range.startContainer.nodeType === 1
+                ? sel.range.startContainer
+                : sel.range.startContainer.parentElement
+            const pdfPage = startEl?.closest?.('.pdf-page')
+            const endNode = pdfPage || sel.doc.body
+            end.setEnd(endNode, endNode.childNodes.length)
             return end.toString().replace(/[ \t]+/g, ' ').trim()
         } catch {
             return sel.text || ''
@@ -1103,7 +1119,7 @@ export class ReaderController {
 
     #deselectAll() {
         this.view?.deselect()
-        this.scroller?.deselect()
+        this.surface?.deselect()
     }
 
     #initAnnotationPopover() {
@@ -1122,7 +1138,7 @@ export class ReaderController {
                     this.#activeAnnotation.color = btn.dataset.annColor
                     await saveAnnotation(this.#activeAnnotation)
                     this.view?.addAnnotation({ value: this.#activeAnnotation.cfi, ...this.#activeAnnotation })
-                    this.scroller?.addAnnotation(this.#activeAnnotation)
+                    this.surface?.addAnnotation(this.#activeAnnotation)
                     this.#renderNotesTab()
                     colorsEl.querySelectorAll('.hl-dot').forEach(d => d.classList.toggle('active', d === btn))
                 })
@@ -1329,7 +1345,7 @@ export class ReaderController {
 
             // Build TOC & Segmented Chapter Map
             this.#renderTOC(view.book.toc || [])
-            this.#buildChapterSegments()
+            await this.#buildChapterSegments()
             this.#renderNotesTab()
             this.#clearSearch()
 
@@ -1339,12 +1355,12 @@ export class ReaderController {
             document.getElementById('reader-view')?.classList.toggle('pdf-mode', isPdf)
             this.#syncAppearanceUI()
             if (isPdf) {
-                await this.#activateContinuousScroll(bookRecord.lastCfi || 0)
+                await this.#activateSurface(bookRecord.lastCfi || 0)
             } else if (this.settings.layout === 'scrolled' && !view.isFixedLayout) {
                 this.#applyPaginatorStyles()
-                await this.#activateContinuousScroll(bookRecord.lastCfi || 0)
+                await this.#activateSurface(bookRecord.lastCfi || 0)
             } else {
-                this.#deactivateContinuousScroll()
+                this.#deactivateSurface()
                 this.#applyPaginatorStyles()
                 await view.init({
                     lastLocation: bookRecord.lastCfi || null,
@@ -1391,16 +1407,25 @@ export class ReaderController {
         this.#closeAppearancePopover()
         this.closeDrawer()
         try {
-            this.#deactivateContinuousScroll()
+            this.#deactivateSurface()
         } catch (err) {
             console.error('Failed to leave continuous scroll:', err)
         }
         this.#searchToken++
         if (this.view) {
+            // foliate-view.close() does not destroy the book. For PDFs that
+            // would leak the PDF.js worker/transport, so destroy explicitly
+            // (EPUB books have no such destroy and are untouched).
+            const pdfBook = this.view.book?.isPDF ? this.view.book : null
             try {
                 this.view.close()
             } catch (err) {
                 console.error('Failed to close book view:', err)
+            }
+            if (pdfBook) {
+                try {
+                    Promise.resolve(pdfBook.destroy()).catch(() => {})
+                } catch { /* already destroyed */ }
             }
             this.view.remove()
             this.view = null
@@ -1649,7 +1674,7 @@ export class ReaderController {
     }
 
     // ---- Segmented Bottom Chapter Map ----
-    #buildChapterSegments() {
+    async #buildChapterSegments() {
         const segEl = document.getElementById('chapter-segments')
         if (!segEl || !this.view) return
 
@@ -1662,7 +1687,10 @@ export class ReaderController {
         for (const item of leaves(book.toc || [])) {
             const label = (item.label || '').replace(/\s+/g, ' ').trim()
             if (!label || !item.href) continue
-            const resolved = book.resolveHref?.(item.href)
+            // PDF resolveHref is async; EPUB/others may be sync. Awaiting
+            // either keeps the TOC chapter map accurate for PDF outlines.
+            let resolved
+            try { resolved = await book.resolveHref?.(item.href) } catch { continue }
             if (!resolved || typeof resolved.index !== 'number') continue
             const startFrac = fractions[resolved.index]
             if (typeof startFrac !== 'number') continue
@@ -2063,6 +2091,14 @@ export class ReaderController {
     async #createHighlightFromSelection(colorId, openNoteAfter) {
         const sel = this.#activeSelection
         if (!sel || !this.bookRecord?.id) return
+        if (this.view?.book?.isPDF) {
+            // Honest failure instead of saving a CFI the PDF surface
+            // cannot resolve back to a highlight. (Visibility of the
+            // highlight controls is also removed by .pdf-mode CSS.)
+            this.#callbacks.onToast('Highlights are not supported in PDFs yet')
+            this.#hideSelectionPopover()
+            return
+        }
 
         const ann = {
             id: uid(),
@@ -2086,7 +2122,7 @@ export class ReaderController {
         this.#rebuildAnnotationMap()
 
         this.view?.addAnnotation({ value: ann.cfi, ...ann })
-        this.scroller?.addAnnotation(ann)
+        this.surface?.addAnnotation(ann)
         this.#deselectAll()
         this.#hideSelectionPopover()
         this.#renderNotesTab()
@@ -2144,7 +2180,7 @@ export class ReaderController {
         this.#rebuildAnnotationMap()
         if (ann.type === 'highlight' && ann.cfi) {
             this.view?.deleteAnnotation({ value: ann.cfi })
-            this.scroller?.deleteAnnotation(ann.cfi)
+            this.surface?.deleteAnnotation(ann.cfi)
         }
         this.#updateBookmarkButton()
         this.#renderNotesTab()
@@ -2232,6 +2268,15 @@ export class ReaderController {
 
     // ---- Search ----
     async #runSearch(query) {
+        if (this.view?.book?.isPDF) {
+            // foliate-view search would iterate sections with no
+            // createDocument and report a false "0 matches"; say so plainly.
+            const statusEl = document.getElementById('search-status')
+            const progressEl = document.getElementById('search-progress-bar')
+            if (statusEl) statusEl.textContent = 'Search is not supported for PDFs yet.'
+            if (progressEl) progressEl.hidden = true
+            return
+        }
         const statusEl = document.getElementById('search-status')
         const progressEl = document.getElementById('search-progress-bar')
         const resultsEl = document.getElementById('search-results')
@@ -2283,7 +2328,7 @@ export class ReaderController {
                         btn.innerHTML = `${escapeHtml(pre)}<mark>${escapeHtml(match)}</mark>${escapeHtml(post)}`
                         btn.addEventListener('click', () => {
                             if (this.isContinuousMode) {
-                                this.scroller.goTo(item.cfi, true)
+                                this.surface.goTo(item.cfi, true)
                             } else {
                                 this.view?.select(item.cfi)
                             }
@@ -2510,6 +2555,11 @@ export class ReaderController {
     }
 
     #onGlobalClick(e) {
+        // PDF pages are in the main document (EPUB content is in iframes
+        // and never reaches this handler). The PdfPageStack handles page
+        // clicks itself; treating them as outside clicks here would hide
+        // the selection popover the stack just opened on mouseup.
+        if (this.view?.book?.isPDF && e.target.closest?.('#continuous-stage')) return
         const ap = document.getElementById('appearance-popover')
         if (ap && !ap.hidden && !ap.contains(e.target) && !e.target.closest('#appearance-btn')) {
             this.#closeAppearancePopover()

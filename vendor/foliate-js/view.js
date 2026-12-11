@@ -104,7 +104,7 @@ export const makeBook = async file => {
         }
     }
     else if (await isPDF(file)) {
-        const { makePDF } = await import('./pdf.js?v=ui2')
+        const { makePDF } = await import('./pdf.js?v=pdfdom1')
         book = await makePDF(file)
     }
     else {

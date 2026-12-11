@@ -1168,31 +1168,85 @@ foliate-view::part(foot) {
     width: 100%;
 }
 
-/* PDFs are a vertical stack of single pages, not a reflowable book. */
+/* PDFs are a vertical stack of single main-DOM pages (PdfPageStack),
+   not reflowable chapters and not per-page iframes. overflow-x is auto
+   so a future zoom multiplier wider than the column can pan sideways;
+   at zoom=1 pages fit the column exactly and nothing scrolls sideways. */
 .continuous-stage.is-pdf {
     padding: 22px 24px 88px;
+    overflow-x: auto;
+    /* PdfPageStack compensates scrollTop itself when discovered page
+       heights replace placeholders; browser scroll anchoring would
+       apply the same delta a second time. */
+    overflow-anchor: none;
 }
-.continuous-stage.is-pdf .cscroll-column {
+.pdf-stack-column {
+    width: 100%;
     max-width: 980px;
+    margin: 0 auto;
 }
-.continuous-stage.is-pdf .cscroll-section {
+.pdf-page-section {
     margin: 0 0 22px;
+}
+.pdf-page {
+    position: relative;
+    margin: 0 auto;
     overflow: hidden;
     background: #fff;
+    color-scheme: light;
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22), 0 1px 3px rgba(0, 0, 0, 0.18);
+    /* PDF.js layer geometry: --scale-factor is set per page by
+       PdfPageStack (fit-width scale); these mirror pdf_viewer.css. */
+    --user-unit: 1;
+    --total-scale-factor: calc(var(--scale-factor, 1) * var(--user-unit));
+    --scale-round-x: 1px;
+    --scale-round-y: 1px;
 }
-.continuous-stage.is-pdf .cscroll-frame-wrap {
-    background: #fff;
+.pdf-page canvas.pdf-canvas {
+    display: block;
 }
-.continuous-stage.is-pdf .cscroll-divider {
+/* Rotation: PDF.js bakes rotation into the page viewport (swapped dims,
+   rotated canvas) and stamps data-main-rotation on the text and
+   annotation layers, whose own boxes stay in unrotated page space.
+   pdf_viewer.css rotates every such element globally; scope the same
+   rule inside .pdf-page so the page box itself (already sized to the
+   rotated viewport) is never caught by it. */
+.pdf-page [data-main-rotation="90"] {
+    transform: rotate(90deg) translateY(-100%);
+}
+.pdf-page [data-main-rotation="180"] {
+    transform: rotate(180deg) translate(-100%, -100%);
+}
+.pdf-page [data-main-rotation="270"] {
+    transform: rotate(270deg) translateX(-100%);
+}
+.pdf-highlight-layer {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+}
+/* PDF.js appends offscreen canvases while measuring text layers; in the
+   main document they must never become visible layout boxes. */
+.hiddenCanvasElement {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 0;
+    height: 0;
     display: none;
-}
-.continuous-stage.is-pdf .cscroll-iframe {
-    background: #fff;
 }
 
 /* PDFs are rendered pages: typography and reflow controls do not apply. */
 .pdf-mode #appearance-popover .pdf-hide {
+    display: none;
+}
+/* Custom highlights cannot be saved for PDFs yet (see ReaderController);
+   hide the controls instead of offering a broken action. Selection
+   itself (dictionary/wiki/translate/speak/copy) stays available. */
+.pdf-mode .selection-colors,
+.pdf-mode #sel-note-btn {
     display: none;
 }
 
@@ -2167,5 +2221,5 @@ foliate-view::part(foot) {
     .edge-nav { display: none; }
     .continuous-stage { padding: 18px 16px 80px; }
     .continuous-stage.is-pdf { padding: 10px 10px 64px; }
-    .continuous-stage.is-pdf .cscroll-section { margin-bottom: 14px; }
+    .continuous-stage.is-pdf .pdf-page-section { margin-bottom: 14px; }
 }

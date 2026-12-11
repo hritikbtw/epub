@@ -4,119 +4,6 @@ import './vendor/pdfjs/pdf.mjs'
 const pdfjsLib = globalThis.pdfjsLib
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsPath('pdf.worker.mjs')
 
-const fetchText = async url => await (await fetch(url)).text()
-
-// https://raw.githubusercontent.com/mozilla/pdf.js/refs/tags/v5.5.207/web/text_layer_builder.css
-const textLayerBuilderCSS = await fetchText(pdfjsPath('text_layer_builder.css'))
-
-// https://raw.githubusercontent.com/mozilla/pdf.js/refs/tags/v5.5.207/web/annotation_layer_builder.css
-const annotationLayerBuilderCSS = await fetchText(pdfjsPath('annotation_layer_builder.css'))
-
-const render = async (page, doc, zoom) => {
-    // Keep CSS layout at the requested scale and render the bitmap at
-    // devicePixelRatio. The old code scaled the whole document down by 1/DPR;
-    // that left the text layer and body at half width on HiDPI screens while
-    // the canvas stayed full width.
-    const outputScale = Math.max(1, devicePixelRatio || 1)
-    const viewport = page.getViewport({ scale: zoom })
-    const renderViewport = page.getViewport({ scale: zoom * outputScale })
-    doc.documentElement.style.removeProperty('transform')
-    doc.documentElement.style.removeProperty('transform-origin')
-    doc.documentElement.style.setProperty('--scale-factor', zoom)
-
-    // the canvas must be in the `PDFDocument`'s `ownerDocument`
-    // (`globalThis.document` by default); that's where the fonts are loaded
-    const canvas = document.createElement('canvas')
-    canvas.width = Math.ceil(renderViewport.width)
-    canvas.height = Math.ceil(renderViewport.height)
-    canvas.style.width = `${viewport.width}px`
-    canvas.style.height = `${viewport.height}px`
-    const canvasContext = canvas.getContext('2d')
-    await page.render({ canvasContext, viewport: renderViewport }).promise
-    doc.querySelector('#canvas').replaceChildren(doc.adoptNode(canvas))
-
-    const container = doc.querySelector('.textLayer')
-    // A resize re-renders the page. PDF.js appends the new text layer, so clear
-    // the previous one or the page ends up with doubled, unselectable glyphs.
-    container.replaceChildren()
-    const textLayer = new pdfjsLib.TextLayer({
-        textContentSource: await page.streamTextContent(),
-        container, viewport,
-    })
-    await textLayer.render()
-
-    // hide "offscreen" canvases appended to docuemnt when rendering text layer
-    // https://github.com/mozilla/pdf.js/blob/642b9a5ae67ef642b9a8808fd9efd447e8c350e2/web/pdf_viewer.css#L51-L58
-    for (const canvas of document.querySelectorAll('.hiddenCanvasElement'))
-        Object.assign(canvas.style, {
-            position: 'absolute',
-            top: '0',
-            left: '0',
-            width: '0',
-            height: '0',
-            display: 'none',
-        })
-
-    // fix text selection
-    // https://github.com/mozilla/pdf.js/blob/642b9a5ae67ef642b9a8808fd9efd447e8c350e2/web/text_layer_builder.js#L105-L107
-    const endOfContent = document.createElement('div')
-    endOfContent.className = 'endOfContent'
-    container.append(endOfContent)
-    // TODO: this only works in Firefox; see https://github.com/mozilla/pdf.js/pull/17923
-    container.onpointerdown = () => container.classList.add('selecting')
-    container.onpointerup = () => container.classList.remove('selecting')
-
-    const div = doc.querySelector('.annotationLayer')
-    div.replaceChildren()
-    const linkService = {
-        goToDestination: () => {},
-        getDestinationHash: dest => JSON.stringify(dest),
-        addLinkAttributes: (link, url) => link.href = url,
-    }
-    await new pdfjsLib.AnnotationLayer({ page, viewport, div, linkService })
-        .render({ annotations: await page.getAnnotations() })
-}
-
-const renderPage = async (page, getImageBlob) => {
-    const viewport = page.getViewport({ scale: 1 })
-    if (getImageBlob) {
-        const canvas = document.createElement('canvas')
-        canvas.height = viewport.height
-        canvas.width = viewport.width
-        const canvasContext = canvas.getContext('2d')
-        await page.render({ canvasContext, viewport }).promise
-        return new Promise(resolve => canvas.toBlob(resolve))
-    }
-    const src = URL.createObjectURL(new Blob([`
-        <!DOCTYPE html>
-        <html lang="en">
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=${viewport.width}, height=${viewport.height}">
-        <style>
-        html, body {
-            margin: 0;
-            padding: 0;
-        }
-        /*
-        https://github.com/mozilla/pdf.js/commit/bd05b255fabfc313b194bfe9a17ccded4d90fb5a
-        */
-        :root {
-          --user-unit: 1;
-          --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
-          --scale-round-x: 1px;
-          --scale-round-y: 1px;
-        }
-        ${textLayerBuilderCSS}
-        ${annotationLayerBuilderCSS}
-        </style>
-        <div id="canvas"></div>
-        <div class="textLayer"></div>
-        <div class="annotationLayer"></div>
-    `], { type: 'text/html' }))
-    const onZoom = ({ doc, scale }) => render(page, doc, scale)
-    return { src, onZoom }
-}
-
 const makeTOCItem = item => ({
     label: item.title,
     href: JSON.stringify(item.dest),
@@ -137,9 +24,55 @@ export const makePDF = async file => {
         isEvalSupported: false,
     }).promise
 
+    // Page geometry, cached at scale 1. Width/height already account for
+    // page rotation (PDF.js swaps them for 90/270 degree viewports).
+    const dimsCache = new Map()
+    const getPageDims = async index => {
+        const cached = dimsCache.get(index)
+        if (cached) return cached
+        const page = await pdf.getPage(index + 1)
+        const viewport = page.getViewport({ scale: 1 })
+        const dims = {
+            width: viewport.width,
+            height: viewport.height,
+            rotation: viewport.rotation,
+            // /UserUnit scales the default user space. The viewport above
+            // already includes it; the text/annotation layers need the
+            // factor separately for their --total-scale-factor.
+            userUnit: page.userUnit || 1,
+        }
+        dimsCache.set(index, dims)
+        return dims
+    }
+
+    // Resolve an explicit destination (array) or a named destination
+    // (string) to a zero-based page index. Returns null when unresolvable.
+    const resolveDestination = async destInput => {
+        let parsed = destInput
+        if (typeof parsed === 'string') {
+            try { parsed = JSON.parse(parsed) } catch { /* named destination */ }
+        }
+        const dest = typeof parsed === 'string'
+            ? await pdf.getDestination(parsed) : parsed
+        if (!Array.isArray(dest) || !dest.length) return null
+        try {
+            const index = await pdf.getPageIndex(dest[0])
+            return { index, dest }
+        } catch {
+            return null
+        }
+    }
+
     const book = {
         isPDF: true,
         pageCount: pdf.numPages,
+        // The PDFDocumentProxy. PdfPageStack renders pages from this in the
+        // main document; there is no per-page document or iframe anymore.
+        pdf,
+        // Zero-based book index, matching `sections` (pdf.getPage is 1-based).
+        getPage: index => pdf.getPage(index + 1),
+        getPageDims,
+        resolveDestination,
         // PDFs are read one page at a time. `spread: 'none'` also keeps the
         // paginated fallback from silently becoming a two-page spread.
         rendition: { layout: 'pre-paginated', spread: 'none' },
@@ -163,35 +96,39 @@ export const makePDF = async file => {
     const outline = await pdf.getOutline()
     book.toc = outline?.map(makeTOCItem)
 
-    const cache = new Map()
+    // Geometry stubs only. foliate-view uses these for section progress and
+    // TOC grouping; PdfPageStack owns actual rendering and replaces `size`
+    // with aspect-derived values as real page dimensions are discovered.
+    // There is deliberately no section `load()`/`createDocument()` path:
+    // pages are no longer HTML documents (and never blob: iframes).
     book.sections = Array.from({ length: pdf.numPages }).map((_, i) => ({
         id: i,
-        load: async () => {
-            const cached = cache.get(i)
-            if (cached) return cached
-            const url = await renderPage(await pdf.getPage(i + 1))
-            cache.set(i, url)
-            return url
-        },
         size: 1000,
     }))
     book.isExternal = uri => /^\w+:/i.test(uri)
     book.resolveHref = async href => {
-        const parsed = JSON.parse(href)
-        const dest = typeof parsed === 'string'
-            ? await pdf.getDestination(parsed) : parsed
-        const index = await pdf.getPageIndex(dest[0])
-        return { index }
+        const resolved = await resolveDestination(href)
+        return resolved ? { index: resolved.index } : { index: 0 }
     }
     book.splitTOCHref = async href => {
-        const parsed = JSON.parse(href)
-        const dest = typeof parsed === 'string'
-            ? await pdf.getDestination(parsed) : parsed
-        const index = await pdf.getPageIndex(dest[0])
-        return [index, null]
+        const resolved = await resolveDestination(href)
+        return resolved ? [resolved.index, null] : [0, null]
     }
     book.getTOCFragment = doc => doc.documentElement
-    book.getCover = async () => renderPage(await pdf.getPage(1), true)
+    // Library covers still need a bitmap of page 1; this is a plain image
+    // blob, unrelated to the old per-page HTML rendering path.
+    book.getCover = async () => {
+        const page = await pdf.getPage(1)
+        const viewport = page.getViewport({ scale: 1 })
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.ceil(viewport.width)
+        canvas.height = Math.ceil(viewport.height)
+        await page.render({
+            canvasContext: canvas.getContext('2d'),
+            viewport,
+        }).promise
+        return new Promise(resolve => canvas.toBlob(resolve))
+    }
     book.destroy = () => pdf.destroy()
     return book
 }
