@@ -373,6 +373,9 @@ export class PdfPageStack {
     #zoomBadge = null
     #wheelHandler = null
     #wheelRenderTimer = 0
+    #relayoutRenderTimer = 0
+    #wheelZoom = null
+    #wheelEndTimer = 0
     #currentPdfLocation = null
     #textModels = new Map() // page index -> canonical text model (resolved)
     #textModelPromises = new Map() // page index -> Promise<model>
@@ -413,6 +416,7 @@ export class PdfPageStack {
         // A preview transform would corrupt the focal capture below
         // (rects are scaled) and double-scale the committed layout.
         if (this.#pinch) this.#cancelPinch()
+        if (this.#wheelZoom) this.#cancelWheelZoom()
         this.#commitZoom(next, this.#focalAtViewportCenter())
     }
 
@@ -629,8 +633,11 @@ export class PdfPageStack {
             this.#column.style.width = `${Math.round(width)}px`
             this.#column.style.maxWidth = 'none'
         } else {
+            // Keep max-width stable while the sidebar/window animates. The
+            // column follows the stage at width:100%; rewriting its width
+            // on every animation frame caused the PDF sidebar jank.
             this.#column.style.width = ''
-            this.#column.style.maxWidth = `${Math.round(this.#baseWidth)}px`
+            this.#column.style.maxWidth = `${Math.round(preset)}px`
         }
     }
 
@@ -670,9 +677,12 @@ export class PdfPageStack {
         // The page box is about to change size; any sharp clip rendered
         // for the old box would be misaligned until its re-render lands.
         this.#hideSharp(entry)
-        const { width, height, dims } = this.#cssSizeFor(entry)
-        entry.pageEl.style.width = `${Math.round(width)}px`
-        entry.pageEl.style.height = `${Math.round(height)}px`
+        const { width, dims } = this.#cssSizeFor(entry)
+        // Page boxes are CSS aspect-ratio boxes. Rewriting width/height on
+        // every page during resize/sidebar animation was the main jank.
+        entry.pageEl.style.removeProperty('width')
+        entry.pageEl.style.removeProperty('height')
+        entry.pageEl.style.setProperty('--pdf-aspect', `${dims.width} / ${dims.height}`)
         // PDF.js layers size themselves from these custom properties.
         // `--scale-factor` is CSS px per default-user-space unit *before*
         // /UserUnit, so the two multiplied give the real text-layer scale.
@@ -771,6 +781,7 @@ export class PdfPageStack {
 
     #relayout() {
         if (this.#destroyed || !this.#column || !this.#pages.length) return
+        const anchor = this.#positioned ? this.#captureAnchor() : null
         this.#applyColumnWidth()
         const width = this.#column.clientWidth
         const dpr = devicePixelRatio || 1
@@ -788,25 +799,28 @@ export class PdfPageStack {
         // the gesture's client-space snapshot; drop the preview instead of
         // committing stale focal geometry.
         if (this.#pinch) this.#cancelPinch()
+        if (this.#wheelZoom) this.#cancelWheelZoom()
 
-        // Preserve the reading anchor while every height rescales.
-        const anchor = this.#positioned ? this.#captureAnchor() : null
         this.#lastColumnWidth = width
         this.#lastDpr = dpr
 
-        const rendered = []
+        // Page boxes reflow as one CSS aspect-ratio pass. Only mounted
+        // pages need their PDF.js layer scale updated; writing every page
+        // on every sidebar frame was the jank.
         for (const entry of this.#pages) {
-            this.#applyEntrySize(entry)
-            // In-flight renders are re-run after they settle so a width
-            // change cannot leave a page painted at the old scale.
-            if (entry.rendered || entry.rendering) rendered.push(entry)
+            if (entry.rendered || entry.rendering) this.#applyEntrySize(entry)
         }
         if (anchor) this.#restoreAnchor(anchor)
-        for (const entry of rendered) {
-            this.#renderPage(entry, { force: true }).catch(() =>
-                console.warn(`PDF re-render failed for page ${entry.index + 1}`))
-        }
-        if (this.#positioned) this.#emitProgressFromScroll()
+
+        // Let the CSS-scaled bitmap carry the drawer transition; repaint
+        // visible pages once after the width settles.
+        if (this.#relayoutRenderTimer) clearTimeout(this.#relayoutRenderTimer)
+        this.#relayoutRenderTimer = setTimeout(() => {
+            this.#relayoutRenderTimer = 0
+            if (this.#destroyed) return
+            this.#renderZoomedPages()
+            if (this.#positioned) this.#emitProgressFromScroll()
+        }, 160)
     }
 
     #captureAnchor() {
@@ -940,8 +954,10 @@ export class PdfPageStack {
                 const { canvas } = entry
                 canvas.width = Math.ceil(renderViewport.width)
                 canvas.height = Math.ceil(renderViewport.height)
-                canvas.style.width = `${viewport.width}px`
-                canvas.style.height = `${viewport.height}px`
+                // The page box owns CSS dimensions (aspect-ratio); the
+                // bitmap follows at 100% so resizes need no inline writes.
+                canvas.style.width = '100%'
+                canvas.style.height = '100%'
                 const canvasContext = canvas.getContext('2d')
                 const task = page.render({ canvasContext, viewport: renderViewport })
                 entry.renderTask = task
@@ -1511,7 +1527,7 @@ export class PdfPageStack {
         // without preventDefault the browser zooms the whole page. Handle it
         // as PDF zoom, anchored at the pointer, and keep Ctrl+-/Ctrl++ native.
         this.#wheelHandler = e => {
-            if (!e.ctrlKey || e.metaKey || this.#destroyed) return
+            if (!e.ctrlKey || e.metaKey || this.#destroyed || this.#pinch) return
             if (e.target?.closest?.('.pdf-zoom-badge')) return
             e.preventDefault()
             e.stopPropagation()
@@ -1520,12 +1536,41 @@ export class PdfPageStack {
             const delta = (e.deltaY || -e.deltaX || 0) * unit
             if (!delta) return
             const factor = Math.exp(-delta / 100)
-            const next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, this.#zoom * factor))
-            if (Math.abs(next - this.#zoom) < 0.001) return
+            let wheel = this.#wheelZoom
+            if (!wheel) {
+                const focal = this.#captureFocal(e.clientX, e.clientY)
+                if (!focal) return
+                wheel = this.#wheelZoom = {
+                    startZoom: this.#zoom,
+                    targetZoom: this.#zoom,
+                    focal,
+                    pages: focal.pages,
+                }
+                this.#container.classList.add('is-pinching')
+                for (const item of wheel.pages) {
+                    const style = item.entry.pageEl.style
+                    style.transformOrigin = `${item.originX}px ${item.originY}px`
+                    style.willChange = 'transform'
+                }
+            }
+            wheel.targetZoom = Math.max(ZOOM_MIN,
+                Math.min(ZOOM_MAX, wheel.targetZoom * factor))
+            // Keep the focal client point current; fx/fy describe the page
+            // fraction under the initial pointer and are restored on commit.
+            wheel.focal.clientX = e.clientX
+            wheel.focal.clientY = e.clientY
+            const scale = wheel.targetZoom / wheel.startZoom
+            const transform = `scale(${scale})`
+            for (const item of wheel.pages) {
+                item.entry.pageEl.style.transform = transform
+            }
+            this.#updateZoomBadge(wheel.targetZoom)
             this.#holdPinchUi()
-            this.#commitZoom(next, this.#captureFocal(e.clientX, e.clientY), {
-                deferRender: true,
-            })
+            if (this.#wheelEndTimer) clearTimeout(this.#wheelEndTimer)
+            this.#wheelEndTimer = setTimeout(() => {
+                this.#wheelEndTimer = 0
+                this.#endWheelZoom()
+            }, 140)
         }
         container.addEventListener('wheel', this.#wheelHandler, {
             passive: false,
@@ -1543,6 +1588,7 @@ export class PdfPageStack {
         // a gesture it never saw start would leave the preview stuck.
         this.#pinchStartHandler = e => {
             if (this.#destroyed) return
+            if (this.#wheelZoom) this.#cancelWheelZoom()
             if (e.touches.length > 2) {
                 // A third finger invalidates the two-finger snapshot;
                 // drop the preview rather than resuming it stale when
@@ -1590,9 +1636,11 @@ export class PdfPageStack {
         // Losing the window/tab mid-gesture must not strand the preview.
         window.addEventListener('blur', () => {
             if (this.#pinch) this.#cancelPinch()
+            if (this.#wheelZoom) this.#cancelWheelZoom()
         }, { signal })
         document.addEventListener('visibilitychange', () => {
             if (document.hidden && this.#pinch) this.#cancelPinch()
+            if (document.hidden && this.#wheelZoom) this.#cancelWheelZoom()
         }, { signal })
 
         const TouchManager = globalThis.pdfjsLib?.TouchManager
@@ -1639,10 +1687,11 @@ export class PdfPageStack {
         if (!badge?.isConnected) return
         const zoom = zoomOverride ?? this.#zoom
         badge.textContent = `${Math.round(zoom * 100)}%`
-        badge.hidden = !(zoom > 1.001 || this.#pinch?.previewing)
+        badge.hidden = !(zoom > 1.001 || this.#pinch?.previewing || this.#wheelZoom)
     }
 
     #snapshotPinch(touches) {
+        if (this.#wheelZoom) this.#cancelWheelZoom()
         if (this.#pinch) this.#clearPinchPreview(this.#pinch)
         const [a, b] = touches
         const clientX = (a.clientX + b.clientX) / 2
@@ -1842,6 +1891,48 @@ export class PdfPageStack {
         this.#updateZoomBadge()
     }
 
+    #endWheelZoom() {
+        const wheel = this.#wheelZoom
+        if (!wheel) return
+        this.#wheelZoom = null
+        if (this.#wheelEndTimer) {
+            clearTimeout(this.#wheelEndTimer)
+            this.#wheelEndTimer = 0
+        }
+        for (const item of wheel.pages) {
+            const style = item.entry.pageEl.style
+            style.transform = ''
+            style.transformOrigin = ''
+            style.willChange = ''
+        }
+        this.#container.classList.remove('is-pinching')
+        this.#holdPinchUi()
+        this.#updateZoomBadge(wheel.targetZoom)
+        if (Math.abs(wheel.targetZoom - this.#zoom) < 0.001) {
+            this.#updateZoomBadge()
+            return
+        }
+        this.#commitZoom(wheel.targetZoom, wheel.focal)
+    }
+
+    #cancelWheelZoom() {
+        const wheel = this.#wheelZoom
+        if (!wheel) return
+        this.#wheelZoom = null
+        if (this.#wheelEndTimer) {
+            clearTimeout(this.#wheelEndTimer)
+            this.#wheelEndTimer = 0
+        }
+        for (const item of wheel.pages) {
+            const style = item.entry.pageEl.style
+            style.transform = ''
+            style.transformOrigin = ''
+            style.willChange = ''
+        }
+        this.#container.classList.remove('is-pinching')
+        this.#updateZoomBadge()
+    }
+
     #endPinch() {
         const pinch = this.#pinch
         if (!pinch) return
@@ -1901,7 +1992,11 @@ export class PdfPageStack {
         this.#lastColumnWidth = width
         this.#lastDpr = devicePixelRatio || 1
         this.#gapPx = this.#measureGap()
-        for (const entry of this.#pages) this.#applyEntrySize(entry)
+        // Page boxes reflow from CSS; update PDF.js layer geometry only
+        // for mounted pages.
+        for (const entry of this.#pages) {
+            if (entry.rendered || entry.rendering) this.#applyEntrySize(entry)
+        }
 
         if (focal) {
             const entry = this.#pages[focal.index]
@@ -2595,6 +2690,11 @@ export class PdfPageStack {
             clearTimeout(this.#wheelRenderTimer)
             this.#wheelRenderTimer = 0
         }
+        if (this.#relayoutRenderTimer) {
+            clearTimeout(this.#relayoutRenderTimer)
+            this.#relayoutRenderTimer = 0
+        }
+        this.#cancelWheelZoom()
         this.#observer?.disconnect()
         this.#observer = null
         this.#resizeObs?.disconnect()

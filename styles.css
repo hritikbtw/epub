@@ -1195,6 +1195,9 @@ foliate-view::part(foot) {
 }
 .pdf-page {
     position: relative;
+    width: 100%;
+    height: auto;
+    aspect-ratio: var(--pdf-aspect, 612 / 792);
     margin: 0 auto;
     overflow: hidden;
     background: #fff;
@@ -1209,6 +1212,8 @@ foliate-view::part(foot) {
 }
 .pdf-page canvas.pdf-canvas {
     display: block;
+    width: 100%;
+    height: 100%;
 }
 /* Sharp visible-region overlay over the capped base canvas (see
    PdfPageStack). Positioned/sized inline by the stack. */

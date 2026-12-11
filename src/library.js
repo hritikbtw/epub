@@ -1,4 +1,4 @@
-import { escapeHtml, formatRelativeTime, getCoverPalette, formatBytes } from './utils.js?v=pdfdom5'
+import { escapeHtml, formatRelativeTime, getCoverPalette, formatBytes } from './utils.js?v=pdfdom6'
 
 export class LibraryView {
     #coverUrls = []
