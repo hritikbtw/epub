@@ -11,7 +11,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400..600;1,400..600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Literata:ital,opsz,wght@0,7..72,400..600;1,7..72,400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400..600&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="./styles.css?v=lookup6">
+    <link rel="stylesheet" href="./styles.css?v=pdf5">
 </head>
 <body>
 <!-- Icons: Lucide v1.89.0 (lucide.dev), ISC license -->
@@ -264,7 +264,7 @@
                 <div id="theme-swatches" class="theme-swatches"></div>
             </div>
 
-            <div class="pop-section">
+            <div class="pop-section pdf-hide">
                 <div class="pop-label">Layout</div>
                 <div class="segmented">
                     <button type="button" class="seg-btn" data-layout-mode="spread">Spread</button>
@@ -273,12 +273,12 @@
                 </div>
             </div>
 
-            <div class="pop-section">
+            <div class="pop-section pdf-hide">
                 <div class="pop-label">Typeface</div>
                 <div id="font-options" class="font-options"></div>
             </div>
 
-            <div class="pop-section">
+            <div class="pop-section pdf-hide">
                 <div class="pop-row-head">
                     <span class="pop-label">Font Size</span>
                     <span id="font-size-value" class="pop-value">19px</span>
@@ -290,7 +290,7 @@
                 </div>
             </div>
 
-            <div class="pop-section">
+            <div class="pop-section pdf-hide">
                 <div class="pop-row-head">
                     <span class="pop-label">Line Spacing</span>
                     <span id="line-height-value" class="pop-value">1.65</span>
@@ -298,8 +298,8 @@
                 <input type="range" id="line-height-slider" class="range-full" min="1.2" max="2.1" step="0.05" value="1.65" aria-label="Line spacing">
             </div>
 
-            <div class="pop-section">
-                <div class="pop-label">Column Width</div>
+            <div class="pop-section pdf-page-width">
+                <div id="page-width-label" class="pop-label">Column Width</div>
                 <div class="segmented">
                     <button type="button" class="seg-btn" data-page-width="narrow">Narrow</button>
                     <button type="button" class="seg-btn" data-page-width="medium">Medium</button>
@@ -307,7 +307,7 @@
                 </div>
             </div>
 
-            <div class="pop-section pop-toggles">
+            <div class="pop-section pop-toggles pdf-hide">
                 <label class="toggle-row">
                     <span>Justify text</span>
                     <input type="checkbox" id="toggle-justify" checked>
@@ -472,6 +472,6 @@
     <!-- Toasts -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-    <script type="module" src="./src/app.js?v=lookup6"></script>
+    <script type="module" src="./src/app.js?v=pdf5"></script>
 </body>
 </html>

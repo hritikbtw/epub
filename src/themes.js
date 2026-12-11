@@ -157,6 +157,7 @@ export const DEFAULT_SETTINGS = {
     fontSize: 19,
     lineHeight: 1.65,
     pageWidth: 'medium',
+    pdfPageWidth: 'medium',
     justify: true,
     hyphenate: true,
     overrideStyles: true,

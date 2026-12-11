@@ -13,22 +13,32 @@ const textLayerBuilderCSS = await fetchText(pdfjsPath('text_layer_builder.css'))
 const annotationLayerBuilderCSS = await fetchText(pdfjsPath('annotation_layer_builder.css'))
 
 const render = async (page, doc, zoom) => {
-    const scale = zoom * devicePixelRatio
-    doc.documentElement.style.transform = `scale(${1 / devicePixelRatio})`
-    doc.documentElement.style.transformOrigin = 'top left'
-    doc.documentElement.style.setProperty('--scale-factor', scale)
-    const viewport = page.getViewport({ scale })
+    // Keep CSS layout at the requested scale and render the bitmap at
+    // devicePixelRatio. The old code scaled the whole document down by 1/DPR;
+    // that left the text layer and body at half width on HiDPI screens while
+    // the canvas stayed full width.
+    const outputScale = Math.max(1, devicePixelRatio || 1)
+    const viewport = page.getViewport({ scale: zoom })
+    const renderViewport = page.getViewport({ scale: zoom * outputScale })
+    doc.documentElement.style.removeProperty('transform')
+    doc.documentElement.style.removeProperty('transform-origin')
+    doc.documentElement.style.setProperty('--scale-factor', zoom)
 
     // the canvas must be in the `PDFDocument`'s `ownerDocument`
     // (`globalThis.document` by default); that's where the fonts are loaded
     const canvas = document.createElement('canvas')
-    canvas.height = viewport.height
-    canvas.width = viewport.width
+    canvas.width = Math.ceil(renderViewport.width)
+    canvas.height = Math.ceil(renderViewport.height)
+    canvas.style.width = `${viewport.width}px`
+    canvas.style.height = `${viewport.height}px`
     const canvasContext = canvas.getContext('2d')
-    await page.render({ canvasContext, viewport }).promise
+    await page.render({ canvasContext, viewport: renderViewport }).promise
     doc.querySelector('#canvas').replaceChildren(doc.adoptNode(canvas))
 
     const container = doc.querySelector('.textLayer')
+    // A resize re-renders the page. PDF.js appends the new text layer, so clear
+    // the previous one or the page ends up with doubled, unselectable glyphs.
+    container.replaceChildren()
     const textLayer = new pdfjsLib.TextLayer({
         textContentSource: await page.streamTextContent(),
         container, viewport,
@@ -57,6 +67,7 @@ const render = async (page, doc, zoom) => {
     container.onpointerup = () => container.classList.remove('selecting')
 
     const div = doc.querySelector('.annotationLayer')
+    div.replaceChildren()
     const linkService = {
         goToDestination: () => {},
         getDestinationHash: dest => JSON.stringify(dest),
@@ -126,7 +137,13 @@ export const makePDF = async file => {
         isEvalSupported: false,
     }).promise
 
-    const book = { rendition: { layout: 'pre-paginated' } }
+    const book = {
+        isPDF: true,
+        pageCount: pdf.numPages,
+        // PDFs are read one page at a time. `spread: 'none'` also keeps the
+        // paginated fallback from silently becoming a two-page spread.
+        rendition: { layout: 'pre-paginated', spread: 'none' },
+    }
 
     const { metadata, info } = await pdf.getMetadata() ?? {}
     // TODO: for better results, parse `metadata.getRaw()`

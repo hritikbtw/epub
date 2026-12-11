@@ -1194,6 +1194,34 @@ foliate-view::part(foot) {
     width: 100%;
 }
 
+/* PDFs are a vertical stack of single pages, not a reflowable book. */
+.continuous-stage.is-pdf {
+    padding: 22px 24px 88px;
+}
+.continuous-stage.is-pdf .cscroll-column {
+    max-width: 980px;
+}
+.continuous-stage.is-pdf .cscroll-section {
+    margin: 0 0 22px;
+    overflow: hidden;
+    background: #fff;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22), 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+.continuous-stage.is-pdf .cscroll-frame-wrap {
+    background: #fff;
+}
+.continuous-stage.is-pdf .cscroll-divider {
+    display: none;
+}
+.continuous-stage.is-pdf .cscroll-iframe {
+    background: #fff;
+}
+
+/* PDFs are rendered pages: typography and reflow controls do not apply. */
+.pdf-mode #appearance-popover .pdf-hide {
+    display: none;
+}
+
 .reader-loading {
     position: absolute;
     inset: 0;
@@ -2176,4 +2204,6 @@ foliate-view::part(foot) {
     .history-nav, .hide-sm { display: none; }
     .edge-nav { display: none; }
     .continuous-stage { padding: 18px 16px 80px; }
+    .continuous-stage.is-pdf { padding: 10px 10px 64px; }
+    .continuous-stage.is-pdf .cscroll-section { margin-bottom: 14px; }
 }

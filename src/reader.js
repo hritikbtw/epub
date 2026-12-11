@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js?v=lookup6'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=lookup6'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=lookup6'
-import { ContinuousScroller } from './continuous-scroll.js?v=lookup6'
+import '../vendor/foliate-js/view.js?v=pdf5'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdf5'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=pdf5'
+import { ContinuousScroller } from './continuous-scroll.js?v=pdf5'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=lookup6'
+} from './themes.js?v=pdf5'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=lookup6'
+} from './db.js?v=pdf5'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=lookup6'
+} from './utils.js?v=pdf5'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -93,7 +93,10 @@ export class ReaderController {
     }
 
     get isContinuousMode() {
-        return !!this.scroller && this.settings.layout === 'scrolled' && !this.view?.isFixedLayout
+        if (!this.scroller) return false
+        // PDFs always read as a continuous vertical stack of single pages.
+        if (this.view?.book?.isPDF) return true
+        return this.settings.layout === 'scrolled' && !this.view?.isFixedLayout
     }
 
     #initStaticUI() {
@@ -359,7 +362,8 @@ export class ReaderController {
 
         document.querySelectorAll('[data-page-width]').forEach(btn => {
             btn.addEventListener('click', () => {
-                this.updateSettings({ pageWidth: btn.dataset.pageWidth })
+                const key = this.view?.book?.isPDF ? 'pdfPageWidth' : 'pageWidth'
+                this.updateSettings({ [key]: btn.dataset.pageWidth })
             })
         })
 
@@ -403,9 +407,13 @@ export class ReaderController {
         document.querySelectorAll('[data-layout-mode]').forEach(el => {
             el.classList.toggle('active', el.dataset.layoutMode === s.layout)
         })
+        const isPdf = !!this.view?.book?.isPDF
+        const activePdfWidth = s.pdfPageWidth || 'medium'
         document.querySelectorAll('[data-page-width]').forEach(el => {
-            el.classList.toggle('active', el.dataset.pageWidth === s.pageWidth)
+            el.classList.toggle('active', el.dataset.pageWidth === (isPdf ? activePdfWidth : s.pageWidth))
         })
+        const pageWidthLabel = document.getElementById('page-width-label')
+        if (pageWidthLabel) pageWidthLabel.textContent = isPdf ? 'PDF page width' : 'Column Width'
         const sizeVal = document.getElementById('font-size-value')
         const sizeSlider = document.getElementById('font-size-slider')
         if (sizeVal) sizeVal.textContent = `${s.fontSize}px`
@@ -430,6 +438,14 @@ export class ReaderController {
         saveSettings(this.settings)
         applyAppTheme(this.settings.theme)
         this.#syncAppearanceUI()
+
+        if (this.view?.book?.isPDF) {
+            // Page width is the only PDF reading setting: it re-renders each
+            // page at the new CSS width (the ResizeObserver handles that).
+            // Typography, layout, and justify controls are hidden in PDF mode.
+            this.scroller?.updateStyles(this.settings)
+            return
+        }
 
         if (this.view && !this.view.isFixedLayout) {
             const layoutChanged = patch.layout && patch.layout !== prevLayout
@@ -487,12 +503,13 @@ export class ReaderController {
     }
 
     async #activateContinuousScroll(startTarget) {
-        if (!this.view || this.view.isFixedLayout) return
+        if (!this.view || (this.view.isFixedLayout && !this.view.book?.isPDF)) return
         const contEl = document.getElementById('continuous-stage')
         if (!contEl) return
 
         this.view.hidden = true
         contEl.hidden = false
+        contEl.classList.toggle('is-pdf', !!this.view.book?.isPDF)
         document.getElementById('reader-view')?.classList.add('is-scrolled')
 
         this.scroller?.destroy()
@@ -569,7 +586,10 @@ export class ReaderController {
         this.#headerScrollCleanup?.()
         this.#headerScrollCleanup = null
         const contEl = document.getElementById('continuous-stage')
-        if (contEl) contEl.hidden = true
+        if (contEl) {
+            contEl.hidden = true
+            contEl.classList.remove('is-pdf')
+        }
         if (this.view) this.view.hidden = false
         document.getElementById('reader-view')?.classList.remove('is-scrolled')
     }
@@ -1313,8 +1333,14 @@ export class ReaderController {
             this.#renderNotesTab()
             this.#clearSearch()
 
-            // Start in either Continuous Scroll or Paginated mode
-            if (this.settings.layout === 'scrolled' && !view.isFixedLayout) {
+            // PDFs are always a continuous, single-page vertical stack.
+            // EPUBs keep their existing paginated/scroll preference.
+            const isPdf = !!view.book?.isPDF
+            document.getElementById('reader-view')?.classList.toggle('pdf-mode', isPdf)
+            this.#syncAppearanceUI()
+            if (isPdf) {
+                await this.#activateContinuousScroll(bookRecord.lastCfi || 0)
+            } else if (this.settings.layout === 'scrolled' && !view.isFixedLayout) {
                 this.#applyPaginatorStyles()
                 await this.#activateContinuousScroll(bookRecord.lastCfi || 0)
             } else {
@@ -1386,6 +1412,8 @@ export class ReaderController {
         this.bookRecord = null
         this.#currentLocation = null
         this.#annotations = []
+        document.getElementById('reader-view')?.classList.remove('pdf-mode')
+        this.#syncAppearanceUI()
         this.#annotationsByCfi.clear()
         this.#segments = []
         this.#segmentsExact = []
@@ -2527,6 +2555,24 @@ export class ReaderController {
         }
 
         if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return
+
+        if (this.isContinuousMode) {
+            const cont = document.getElementById('continuous-stage')
+            const down = e.key === 'ArrowDown' || e.key === 'PageDown'
+                || e.key === 'j' || e.key === 'l'
+            const up = e.key === 'ArrowUp' || e.key === 'PageUp'
+                || e.key === 'k' || e.key === 'h'
+            const page = e.key === ' '
+            if (cont && (down || up || page)) {
+                e.preventDefault()
+                const dir = page ? (e.shiftKey ? -1 : 1) : (down ? 1 : -1)
+                cont.scrollBy({
+                    top: dir * Math.max(220, cont.clientHeight * 0.85),
+                    behavior: 'smooth',
+                })
+                return
+            }
+        }
 
         switch (e.key) {
             case 'ArrowLeft':

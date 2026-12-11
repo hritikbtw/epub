@@ -1,11 +1,11 @@
-import { makeBook } from '../vendor/foliate-js/view.js?v=lookup6'
-import { loadSettings, applyAppTheme, saveSettings, THEMES } from './themes.js?v=lookup6'
-import { getAllBooks, getBook, saveBook, deleteBook } from './db.js?v=lookup6'
-import { LibraryView } from './library.js?v=lookup6'
-import { ReaderController } from './reader.js?v=lookup6'
+import { makeBook } from '../vendor/foliate-js/view.js?v=pdf5'
+import { loadSettings, applyAppTheme, saveSettings, THEMES } from './themes.js?v=pdf5'
+import { getAllBooks, getBook, saveBook, deleteBook } from './db.js?v=pdf5'
+import { LibraryView } from './library.js?v=pdf5'
+import { ReaderController } from './reader.js?v=pdf5'
 import {
     fingerprintFile, formatLanguageMap, formatContributor, getFormatBadge,
-} from './utils.js?v=lookup6'
+} from './utils.js?v=pdf5'
 
 const THEME_ORDER = ['light', 'stone', 'sage', 'nord', 'charcoal', 'obsidian', 'sepia']
 

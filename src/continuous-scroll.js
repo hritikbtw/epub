@@ -1,5 +1,11 @@
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=lookup6'
-import { buildBookCSS, HIGHLIGHT_COLORS, WIDTH_PRESETS } from './themes.js?v=lookup6'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdf5'
+import { buildBookCSS, HIGHLIGHT_COLORS, WIDTH_PRESETS } from './themes.js?v=pdf5'
+
+const PDF_WIDTH_PRESETS = {
+    narrow: '720px',
+    medium: '980px',
+    wide: '1240px',
+}
 
 const debounce = (fn, wait = 120) => {
     let t
@@ -40,6 +46,8 @@ export class ContinuousScroller {
 
     async open(startTarget = null) {
         const book = this.#view.book
+        const isPdf = !!book.isPDF
+        this.#container.classList.toggle('is-pdf', isPdf)
         const linearSections = []
         let totalSize = 0
         book.sections.forEach((section, bookIndex) => {
@@ -66,7 +74,7 @@ export class ContinuousScroller {
             wrapper.className = 'cscroll-section'
             wrapper.dataset.bookIndex = String(item.bookIndex)
 
-            if (pos > 0) {
+            if (pos > 0 && !isPdf) {
                 const divider = document.createElement('div')
                 divider.className = 'cscroll-divider'
                 wrapper.append(divider)
@@ -103,10 +111,16 @@ export class ContinuousScroller {
         // Lazy load nearby sections as user scrolls
         this.#observer = new IntersectionObserver(entries => {
             for (const io of entries) {
-                if (!io.isIntersecting) continue
                 const idx = parseInt(io.target.dataset.bookIndex, 10)
                 const sec = this.#sectionByBookIndex.get(idx)
-                if (sec && !sec.loaded && !sec.loadingPromise) {
+                if (!sec) continue
+                if (!io.isIntersecting) {
+                    // PDF canvases are large. Keep only the pages near the
+                    // viewport alive; the reserved height keeps scroll stable.
+                    if (this.#view.book?.isPDF) this.#unloadSection(sec)
+                    continue
+                }
+                if (!sec.loaded && !sec.loadingPromise) {
                     this.#loadSection(sec)
                 }
             }
@@ -143,11 +157,29 @@ export class ContinuousScroller {
     }
 
     #applyColumnWidth(columnEl) {
+        if (this.#view.book?.isPDF) {
+            columnEl.style.maxWidth = PDF_WIDTH_PRESETS[this.#settings.pdfPageWidth]
+                || PDF_WIDTH_PRESETS.medium
+            return
+        }
         const preset = WIDTH_PRESETS[this.#settings.pageWidth] || WIDTH_PRESETS.medium
         columnEl.style.maxWidth = preset.maxInline
     }
 
     #makeIframeCSS() {
+        if (this.#view.book?.isPDF) {
+            // The PDF section brings its own text-layer/annotation-layer CSS.
+            // Only kill the document chrome so the page can fill the frame.
+            return `
+                html, body {
+                    margin: 0 !important;
+                    padding: 0 !important;
+                    overflow: hidden !important;
+                    background: #fff !important;
+                }
+                #canvas { line-height: 0; }
+            `
+        }
         return `
             ${buildBookCSS(this.#settings)}
             html, body {
@@ -169,8 +201,11 @@ export class ContinuousScroller {
 
         entry.loadingPromise = (async () => {
             try {
-                const src = await entry.section.load()
-                if (this.#destroyed || !src) return entry
+                const srcOption = await entry.section.load()
+                if (this.#destroyed || !srcOption) return entry
+                const src = typeof srcOption === 'string' ? srcOption : srcOption.src
+                const pdfOnZoom = typeof srcOption === 'object' ? srcOption.onZoom : null
+                if (!src) return entry
 
                 const iframe = document.createElement('iframe')
                 iframe.className = 'cscroll-iframe'
@@ -206,24 +241,65 @@ export class ContinuousScroller {
                 doc.body?.append(overlayer.element)
                 entry.overlayer = overlayer
 
-                // Height sync helper
-                const syncHeight = () => {
-                    if (this.#destroyed || !entry.doc?.documentElement) return
-                    const h = Math.max(
-                        entry.doc.documentElement.scrollHeight || 0,
-                        entry.doc.body?.scrollHeight || 0,
-                        120
-                    )
-                    iframe.style.height = `${h}px`
-                    entry.frameWrap.style.minHeight = '0'
-                    entry.overlayer?.redraw()
-                }
+                let ro
+                if (pdfOnZoom) {
+                    // PDF sections are one-page documents. Render each at the
+                    // exact CSS width of the column (times devicePixelRatio), so
+                    // the bitmap is never stretched after rendering. The page
+                    // height follows the PDF's own aspect ratio.
+                    const viewportMeta = doc.querySelector('meta[name="viewport"]')?.content || ''
+                    const pageWidth = parseFloat(viewportMeta.match(/width=([\d.]+)/)?.[1] || '612')
+                    const pageHeight = parseFloat(viewportMeta.match(/height=([\d.]+)/)?.[1] || '792')
+                    let lastWidth = 0
+                    let lastDpr = 0
+                    let rendering = false
+                    const renderPdf = async () => {
+                        if (this.#destroyed || rendering) return
+                        const width = Math.max(240, entry.frameWrap.clientWidth || this.#container.clientWidth - 40)
+                        const dpr = devicePixelRatio || 1
+                        if (Math.abs(width - lastWidth) < 0.5 && dpr === lastDpr) return
+                        rendering = true
+                        lastWidth = width
+                        lastDpr = dpr
+                        const scale = width / pageWidth
+                        entry.frameWrap.style.minHeight = `${Math.round(pageHeight * scale)}px`
+                        try {
+                            await pdfOnZoom({ doc, scale })
+                            if (this.#destroyed || !entry.loaded || entry.iframe !== iframe) return
+                            iframe.style.height = `${Math.round(pageHeight * scale)}px`
+                            entry.frameWrap.style.minHeight = '0'
+                            entry.overlayer?.redraw()
+                        } finally {
+                            rendering = false
+                        }
+                    }
+                    ro = new ResizeObserver(() => {
+                        renderPdf().catch(err =>
+                            console.warn(`PDF resize failed for section ${entry.bookIndex}`, err))
+                    })
+                    ro.observe(entry.frameWrap)
+                    await new Promise(r => requestAnimationFrame(r))
+                    await renderPdf()
+                } else {
+                    // Height sync helper for reflowable HTML sections
+                    const syncHeight = () => {
+                        if (this.#destroyed || !entry.doc?.documentElement) return
+                        const h = Math.max(
+                            entry.doc.documentElement.scrollHeight || 0,
+                            entry.doc.body?.scrollHeight || 0,
+                            120
+                        )
+                        iframe.style.height = `${h}px`
+                        entry.frameWrap.style.minHeight = '0'
+                        entry.overlayer?.redraw()
+                    }
 
-                syncHeight()
-                doc.fonts?.ready?.then(() => syncHeight())
-                const ro = new ResizeObserver(() => syncHeight())
-                ro.observe(doc.documentElement)
-                if (doc.body) ro.observe(doc.body)
+                    syncHeight()
+                    doc.fonts?.ready?.then(() => syncHeight())
+                    ro = new ResizeObserver(() => syncHeight())
+                    ro.observe(doc.documentElement)
+                    if (doc.body) ro.observe(doc.body)
+                }
                 entry.resizeObs = ro
 
                 // Bind interactions inside iframe
@@ -239,7 +315,25 @@ export class ContinuousScroller {
             }
         })()
 
-        return entry.loadingPromise
+        const loadPromise = entry.loadingPromise
+        loadPromise.finally(() => {
+            if (entry.loadingPromise === loadPromise) entry.loadingPromise = null
+        })
+        return loadPromise
+    }
+
+    #unloadSection(entry) {
+        if (!entry.loaded) return
+        const h = entry.iframe?.getBoundingClientRect().height || entry.frameWrap.offsetHeight
+        entry.resizeObs?.disconnect()
+        entry.resizeObs = null
+        entry.frameWrap.replaceChildren()
+        entry.frameWrap.style.minHeight = `${Math.max(120, Math.round(h))}px`
+        entry.iframe = null
+        entry.doc = null
+        entry.overlayer = null
+        entry.loaded = false
+        entry.loadingPromise = null
     }
 
     #bindIframeEvents(entry) {
@@ -333,6 +427,10 @@ export class ContinuousScroller {
         this.#settings = settings
         const col = this.#container.querySelector('.cscroll-column')
         if (col) this.#applyColumnWidth(col)
+
+        // PDF pages are re-rendered by their own ResizeObserver; rebuilding
+        // their height from scrollHeight would use pre-DPR layout pixels.
+        if (this.#view.book?.isPDF) return
 
         const css = this.#makeIframeCSS()
         for (const entry of this.#sections) {
