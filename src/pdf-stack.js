@@ -371,6 +371,8 @@ export class PdfPageStack {
     #pinch = null
     #pinchHoldUntil = 0
     #zoomBadge = null
+    #wheelHandler = null
+    #wheelRenderTimer = 0
     #currentPdfLocation = null
     #textModels = new Map() // page index -> canonical text model (resolved)
     #textModelPromises = new Map() // page index -> Promise<model>
@@ -1505,6 +1507,31 @@ export class PdfPageStack {
         const { signal } = this.#touchAbort
         this.#createZoomBadge()
 
+        // Chromium/Linux trackpad pinch is a wheel event with ctrlKey=true;
+        // without preventDefault the browser zooms the whole page. Handle it
+        // as PDF zoom, anchored at the pointer, and keep Ctrl+-/Ctrl++ native.
+        this.#wheelHandler = e => {
+            if (!e.ctrlKey || e.metaKey || this.#destroyed) return
+            if (e.target?.closest?.('.pdf-zoom-badge')) return
+            e.preventDefault()
+            e.stopPropagation()
+            const unit = e.deltaMode === 1
+                ? 16 : e.deltaMode === 2 ? container.clientHeight : 1
+            const delta = (e.deltaY || -e.deltaX || 0) * unit
+            if (!delta) return
+            const factor = Math.exp(-delta / 100)
+            const next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, this.#zoom * factor))
+            if (Math.abs(next - this.#zoom) < 0.001) return
+            this.#holdPinchUi()
+            this.#commitZoom(next, this.#captureFocal(e.clientX, e.clientY), {
+                deferRender: true,
+            })
+        }
+        container.addEventListener('wheel', this.#wheelHandler, {
+            passive: false,
+            signal,
+        })
+
         // Capture phase on purpose: this runs before TouchManager's own
         // bubble-phase touchstart. Its pinch origin is a screen-space
         // midpoint, which is not the same coordinate space as the page
@@ -1852,7 +1879,7 @@ export class PdfPageStack {
     // only on pinch end means touchmove never touches a canvas, and the
     // captured page fraction is put back under the same client point so
     // the content does not jump while every page height rescales.
-    #commitZoom(nextZoom, focal = null) {
+    #commitZoom(nextZoom, focal = null, { deferRender = false } = {}) {
         if (this.#destroyed || !this.#column || !this.#pages.length) return
         const target = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, nextZoom))
         if (Math.abs(target - this.#zoom) < 0.001) {
@@ -1911,7 +1938,26 @@ export class PdfPageStack {
         // the observer next runs), so a large jump does not leave stale
         // canvases lingering at the old scale. Of the retained pages,
         // re-render those already painted or about to be visible at the
-        // new zoom; the observer keeps owning the rest.
+        // new zoom; the observer keeps owning the rest. Trackpad wheel
+        // streams are coalesced so one pinch does not rerender every event.
+        this.#retainNearViewport()
+        if (deferRender) {
+            if (this.#wheelRenderTimer) clearTimeout(this.#wheelRenderTimer)
+            this.#wheelRenderTimer = setTimeout(() => {
+                this.#wheelRenderTimer = 0
+                if (this.#destroyed || this.#pinch?.previewing) return
+                this.#renderZoomedPages()
+            }, 140)
+        } else {
+            this.#renderZoomedPages()
+        }
+        this.#updateZoomBadge()
+        this.#emitProgressFromScroll()
+    }
+
+    #renderZoomedPages() {
+        if (this.#destroyed) return
+        const container = this.#container
         const retained = this.#retainNearViewport()
         const viewTop = container.scrollTop - PINCH_PREVIEW_MARGIN
         const viewBottom = container.scrollTop + container.clientHeight
@@ -1924,8 +1970,6 @@ export class PdfPageStack {
                 this.#renderPage(entry, { force: true }).catch(() => {})
             }
         }
-        this.#updateZoomBadge()
-        this.#emitProgressFromScroll()
     }
 
     updateStyles(settings) {
@@ -2543,6 +2587,14 @@ export class PdfPageStack {
         this.#touchAbort = null
         this.#pinchStartHandler = null
         this.#pinchMoveHandler = null
+        if (this.#wheelHandler) {
+            this.#container.removeEventListener('wheel', this.#wheelHandler)
+            this.#wheelHandler = null
+        }
+        if (this.#wheelRenderTimer) {
+            clearTimeout(this.#wheelRenderTimer)
+            this.#wheelRenderTimer = 0
+        }
         this.#observer?.disconnect()
         this.#observer = null
         this.#resizeObs?.disconnect()

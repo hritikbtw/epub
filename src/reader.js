@@ -2,7 +2,7 @@ import '../vendor/foliate-js/view.js?v=pdfdom1'
 import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdfdom1'
 import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=pdfdom1'
 import { ContinuousScroller } from './continuous-scroll.js?v=pdfdom1'
-import { PdfPageStack, isPdfLocator, pdfLocatorPage } from './pdf-stack.js?v=pdfdom4'
+import { PdfPageStack, isPdfLocator, pdfLocatorPage } from './pdf-stack.js?v=pdfdom5'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
@@ -12,7 +12,7 @@ import {
 } from './db.js?v=pdfdom1'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=pdfdom4'
+} from './utils.js?v=pdfdom5'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
