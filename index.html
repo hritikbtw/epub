@@ -11,7 +11,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400..600;1,400..600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Literata:ital,opsz,wght@0,7..72,400..600;1,7..72,400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400..600&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="./styles.css?v=pdf5">
+    <link rel="stylesheet" href="./styles.css?v=ui2">
 </head>
 <body>
 <!-- Icons: Lucide v1.89.0 (lucide.dev), ISC license -->
@@ -50,7 +50,7 @@
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
                             <path d="M12 5v14M5 12h14"/>
                         </svg>
-                        Add Books
+                        Add books
                     </button>
                 </div>
             </div>
@@ -70,7 +70,7 @@
                     <p class="drop-card-formats">EPUB · MOBI · AZW3 · KF8 · FB2 · CBZ · PDF</p>
                     <div class="drop-card-actions">
                         <button type="button" id="empty-browse-btn" class="btn btn-primary">
-                            Open Files
+                            Add books
                         </button>
                     </div>
                 </div>
@@ -93,8 +93,8 @@
                             <input type="search" id="library-search" placeholder="Filter by title or author..." aria-label="Filter library">
                         </div>
                         <select id="library-sort" class="select-input" aria-label="Sort books">
-                            <option value="lastOpened">Recently Read</option>
-                            <option value="added">Recently Added</option>
+                            <option value="lastOpened">Recently read</option>
+                            <option value="added">Recently added</option>
                             <option value="title">Title (A-Z)</option>
                             <option value="author">Author (A-Z)</option>
                             <option value="progress">Progress</option>
@@ -112,7 +112,7 @@
         <!-- Top Bar -->
         <header id="reader-header" class="reader-header">
             <div class="reader-header-left">
-                <button type="button" id="back-library-btn" class="icon-btn" title="Back to Library" aria-label="Back to Library">
+                <button type="button" id="back-library-btn" class="icon-btn" title="Back to library" aria-label="Back to library">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" stroke-linejoin="miter">
                         <path d="m15 18-6-6 6-6"/>
                     </svg>
@@ -280,7 +280,7 @@
 
             <div class="pop-section pdf-hide">
                 <div class="pop-row-head">
-                    <span class="pop-label">Font Size</span>
+                    <span class="pop-label">Font size</span>
                     <span id="font-size-value" class="pop-value">19px</span>
                 </div>
                 <div class="size-stepper">
@@ -292,14 +292,14 @@
 
             <div class="pop-section pdf-hide">
                 <div class="pop-row-head">
-                    <span class="pop-label">Line Spacing</span>
+                    <span class="pop-label">Line spacing</span>
                     <span id="line-height-value" class="pop-value">1.65</span>
                 </div>
                 <input type="range" id="line-height-slider" class="range-full" min="1.2" max="2.1" step="0.05" value="1.65" aria-label="Line spacing">
             </div>
 
             <div class="pop-section pdf-page-width">
-                <div id="page-width-label" class="pop-label">Column Width</div>
+                <div id="page-width-label" class="pop-label">Column width</div>
                 <div class="segmented">
                     <button type="button" class="seg-btn" data-page-width="narrow">Narrow</button>
                     <button type="button" class="seg-btn" data-page-width="medium">Medium</button>
@@ -472,6 +472,6 @@
     <!-- Toasts -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-    <script type="module" src="./src/app.js?v=pdf5"></script>
+    <script type="module" src="./src/app.js?v=ui2"></script>
 </body>
 </html>

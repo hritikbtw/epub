@@ -1,17 +1,17 @@
-import '../vendor/foliate-js/view.js?v=pdf5'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdf5'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=pdf5'
-import { ContinuousScroller } from './continuous-scroll.js?v=pdf5'
+import '../vendor/foliate-js/view.js?v=ui2'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=ui2'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=ui2'
+import { ContinuousScroller } from './continuous-scroll.js?v=ui2'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=pdf5'
+} from './themes.js?v=ui2'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=pdf5'
+} from './db.js?v=ui2'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=pdf5'
+} from './utils.js?v=ui2'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -413,7 +413,7 @@ export class ReaderController {
             el.classList.toggle('active', el.dataset.pageWidth === (isPdf ? activePdfWidth : s.pageWidth))
         })
         const pageWidthLabel = document.getElementById('page-width-label')
-        if (pageWidthLabel) pageWidthLabel.textContent = isPdf ? 'PDF page width' : 'Column Width'
+        if (pageWidthLabel) pageWidthLabel.textContent = isPdf ? 'PDF page width' : 'Column width'
         const sizeVal = document.getElementById('font-size-value')
         const sizeSlider = document.getElementById('font-size-slider')
         if (sizeVal) sizeVal.textContent = `${s.fontSize}px`

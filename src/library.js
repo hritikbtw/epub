@@ -1,4 +1,4 @@
-import { escapeHtml, formatRelativeTime, getCoverPalette, formatBytes } from './utils.js?v=pdf5'
+import { escapeHtml, formatRelativeTime, getCoverPalette, formatBytes } from './utils.js?v=ui2'
 
 export class LibraryView {
     #coverUrls = []
@@ -83,30 +83,32 @@ export class LibraryView {
 
         container.hidden = false
         const pct = Math.round((recent.fraction || 0) * 100)
+        const started = pct > 0
         const subtitle = [
             recent.chapterTitle,
-            recent.lastOpenedAt ? `Read ${formatRelativeTime(recent.lastOpenedAt)}` : 'Added recently',
+            recent.lastOpenedAt
+                ? `Opened ${formatRelativeTime(recent.lastOpenedAt).toLowerCase()}`
+                : 'Added recently',
         ].filter(Boolean).join(' · ')
 
         container.innerHTML = `
-            <div class="continue-card" data-open-id="${escapeHtml(recent.id)}" tabindex="0" role="button" aria-label="Continue reading ${escapeHtml(recent.title)}">
+            <div class="continue-card" data-open-id="${escapeHtml(recent.id)}" tabindex="0" role="button" aria-label="${started ? 'Continue reading' : 'Read'} ${escapeHtml(recent.title)}">
                 <div class="continue-cover">
                     ${this.#makeCoverMarkup(recent)}
-                    <div class="book-spine-sheen"></div>
                 </div>
                 <div class="continue-body">
-                    <div class="continue-eyebrow">Continue</div>
                     <h2 class="continue-title">${escapeHtml(recent.title || 'Untitled Book')}</h2>
                     ${recent.author ? `<p class="continue-author">${escapeHtml(recent.author)}</p>` : ''}
                     <p class="continue-meta">${escapeHtml(subtitle)}</p>
+                    ${started ? `
                     <div class="continue-progress">
                         <div class="progress-track">
                             <div class="progress-fill" style="width:${pct}%"></div>
                         </div>
                         <span class="continue-pct">${pct}%</span>
-                    </div>
+                    </div>` : ''}
                     <div class="continue-actions">
-                        <span class="btn btn-primary btn-sm">Resume</span>
+                        <span class="btn btn-primary btn-sm">${started ? 'Resume' : 'Read'}</span>
                         <span class="format-pill">${escapeHtml(recent.format || 'EPUB')}</span>
                     </div>
                 </div>
@@ -172,7 +174,6 @@ export class LibraryView {
                 <article class="book-card" data-id="${escapeHtml(book.id)}">
                     <div class="book-cover-wrap" tabindex="0" role="button" aria-label="Open ${escapeHtml(book.title)}">
                         ${this.#makeCoverMarkup(book)}
-                        <div class="book-spine-sheen"></div>
                         <span class="book-format-tag">${escapeHtml(book.format || 'EPUB')}</span>
                         <button class="book-delete-btn" type="button" data-delete-id="${escapeHtml(book.id)}" title="Remove from library" aria-label="Remove ${escapeHtml(book.title)}">
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
