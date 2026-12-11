@@ -1274,12 +1274,31 @@ foliate-view::part(foot) {
 .pdf-mode #appearance-popover .pdf-hide {
     display: none;
 }
-/* Custom highlights cannot be saved for PDFs yet (see ReaderController);
-   hide the controls instead of offering a broken action. Selection
-   itself (dictionary/wiki/translate/speak/copy) stays available. */
-.pdf-mode .selection-colors,
-.pdf-mode #sel-note-btn {
-    display: none;
+/* PDF highlights are first-class (canonical page-text anchors +
+   normalized rects in PdfPageStack), so the selection color dots and
+   note button stay available in PDF mode. */
+.pdf-hl-rect {
+    position: absolute;
+    border-radius: 2px;
+    pointer-events: none;
+}
+.pdf-search-mark {
+    position: absolute;
+    background: rgba(255, 183, 0, 0.35);
+    border-radius: 2px;
+    pointer-events: none;
+}
+.pdf-flash-rect {
+    position: absolute;
+    border-radius: 2px;
+    pointer-events: none;
+    outline: 2px solid var(--accent, #235390);
+    outline-offset: 1px;
+    background: rgba(35, 83, 144, 0.14);
+}
+.pdf-search-flash {
+    outline-color: #d98e00;
+    background: rgba(255, 183, 0, 0.28);
 }
 
 .reader-loading {

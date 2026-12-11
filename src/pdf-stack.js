@@ -1,4 +1,4 @@
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdfdom1'
+import { HIGHLIGHT_COLORS } from './themes.js?v=pdfdom1'
 
 // First-class PDF surface: a single scroll container holding one
 // main-DOM <section> per PDF page (canvas + TextLayer + AnnotationLayer
@@ -76,6 +76,240 @@ const SHARP_CLIP_MARGINS = [640, 360, 180, 0]
 // callback happens to run.
 const RETENTION_MARGIN = 1700
 
+// ---- PDF locator / canonical-text helpers ----
+// A PDF locator is the resume/bookmark source of truth for PDFs:
+// { v:1, kind:'pdf', page (0-based), y (0..1 down the displayed page),
+//   textOffset? (canonical page-text offset, when known) }.
+// Fraction/chapterTitle remain library/export caches only.
+export const isPdfLocator = loc =>
+    !!loc && typeof loc === 'object' && loc.kind === 'pdf'
+    && Number.isInteger(loc.page) && loc.page >= 0
+
+export const pdfLocatorPage = loc => (isPdfLocator(loc) ? loc.page : null)
+
+const clamp01 = v => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0))
+
+const LEGACY_PDF_HL_COLORS = { amber: 'gold', sage: 'green', sky: 'blue', rose: 'rose' }
+const resolvePdfColorHex = id =>
+    (HIGHLIGHT_COLORS[id] || HIGHLIGHT_COLORS[LEGACY_PDF_HL_COLORS[id]]
+        || HIGHLIGHT_COLORS.blue).hex
+
+const hexToRgba = (hex, alpha) => {
+    const m = /^#?([0-9a-f]{6})$/i.exec(hex || '')
+    if (!m) return `rgba(75,140,224,${alpha})`
+    const n = parseInt(m[1], 16)
+    return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`
+}
+
+// Length of a DOM subtree in canonical page-text units: text-node lengths
+// plus 1 per <br> (canonical EOL), skipping the trailing endOfContent box.
+// This mirrors how the canonical text is built from getTextContent items
+// (item.str, plus '\n' after hasEOL items, matching TextLayer's <br>).
+const domTextLength = node => {
+    if (!node) return 0
+    if (node.nodeType === 3) return (node.nodeValue || '').length
+    if (node.nodeType !== 1) return 0
+    if (node.classList?.contains('endOfContent')) return 0
+    if (node.tagName === 'BR') return 1
+    let sum = 0
+    for (const child of node.childNodes) sum += domTextLength(child)
+    return sum
+}
+
+// Canonical offset for a DOM (container, offset) position inside rootEl,
+// or null when the position is outside rootEl's text.
+const domOffsetAt = (rootEl, targetNode, targetOffset) => {
+    if (!rootEl || !targetNode) return null
+    let acc = 0
+    let result = null
+    const visit = node => {
+        if (result != null) return
+        if (node === targetNode) {
+            if (node.nodeType === 3) {
+                result = acc + targetOffset
+            } else if (node.nodeType === 1 && node.tagName === 'BR') {
+                result = acc + (targetOffset ? 1 : 0)
+            } else if (node.nodeType === 1) {
+                let sum = acc
+                const kids = node.childNodes
+                for (let i = 0; i < Math.min(targetOffset, kids.length); i++) {
+                    sum += domTextLength(kids[i])
+                }
+                result = sum
+            }
+            return
+        }
+        if (node.nodeType === 1 && node.classList?.contains('endOfContent')) {
+            if (node.contains(targetNode)) result = acc
+            return
+        }
+        if (node.nodeType === 3) { acc += (node.nodeValue || '').length; return }
+        if (node.nodeType === 1) {
+            if (node.tagName === 'BR') { acc += 1; return }
+            for (const child of node.childNodes) {
+                visit(child)
+                if (result != null) return
+            }
+        }
+    }
+    visit(rootEl)
+    return result
+}
+
+const collectTextSegments = rootEl => {
+    const segments = []
+    let acc = 0
+    const visit = node => {
+        if (node.nodeType === 3) {
+            const len = (node.nodeValue || '').length
+            if (len) {
+                segments.push({ kind: 'text', node, start: acc, length: len })
+                acc += len
+            }
+            return
+        }
+        if (node.nodeType !== 1) return
+        if (node.classList?.contains('endOfContent')) return
+        if (node.tagName === 'BR') {
+            segments.push({ kind: 'br', node, start: acc, length: 1 })
+            acc += 1
+            return
+        }
+        for (const child of node.childNodes) visit(child)
+    }
+    if (rootEl) for (const child of rootEl.childNodes) visit(child)
+    return { segments, total: acc }
+}
+
+const segmentPositionForOffset = (segments, total, offset, bias) => {
+    const off = Math.max(0, Math.min(total, offset))
+    for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]
+        if (off < seg.start + seg.length) {
+            if (seg.kind === 'text') return { node: seg.node, offset: off - seg.start }
+            // A <br> has no children, so offset 1 is an invalid Range
+            // endpoint (IndexSizeError). For an end position, offset 0
+            // (just before the break) is the same canonical boundary and
+            // yields identical rects; for a start, skip to the next text.
+            if (bias === 'end') return { node: seg.node, offset: 0 }
+            for (let j = i + 1; j < segments.length; j++) {
+                if (segments[j].kind === 'text') return { node: segments[j].node, offset: 0 }
+            }
+            return { node: seg.node, offset: 0 }
+        }
+    }
+    for (let i = segments.length - 1; i >= 0; i--) {
+        const seg = segments[i]
+        if (seg.kind === 'text') return { node: seg.node, offset: seg.length }
+    }
+    return null
+}
+
+// Build a live DOM Range for canonical offsets [start,end) in rootEl.
+const rangeFromDomOffsets = (rootEl, start, end) => {
+    if (!rootEl || !Number.isFinite(start) || !Number.isFinite(end)) return null
+    const { segments, total } = collectTextSegments(rootEl)
+    if (!segments.length) return null
+    const s = Math.max(0, Math.min(total, Math.floor(start)))
+    const e = Math.max(0, Math.min(total, Math.floor(end)))
+    if (e <= s) return null
+    const sp = segmentPositionForOffset(segments, total, s, 'start')
+    const ep = segmentPositionForOffset(segments, total, e, 'end')
+    if (!sp || !ep) return null
+    try {
+        const range = document.createRange()
+        range.setStart(sp.node, sp.offset)
+        range.setEnd(ep.node, ep.offset)
+        return range.collapsed ? null : range
+    } catch {
+        return null
+    }
+}
+
+const mergePdfRects = rects => {
+    const sorted = [...rects].sort((a, b) => (a.y - b.y) || (a.x - b.x))
+    const merged = []
+    for (const r of sorted) {
+        const last = merged[merged.length - 1]
+        if (last && Math.abs(last.y - r.y) < 0.002 && Math.abs(last.h - r.h) < 0.004
+            && r.x <= last.x + last.w + 0.004) {
+            const x1 = Math.max(last.x + last.w, r.x + r.w)
+            last.w = x1 - last.x
+        } else {
+            merged.push({ ...r })
+        }
+    }
+    return merged
+}
+
+// Normalized (0..1 of the displayed page box) rects for a DOM range.
+// Only rects whose centre lies in pageEl are kept (multi-page ranges).
+const normalizeRectsFromRange = (range, pageEl) => {
+    if (!range || !pageEl) return []
+    const pr = pageEl.getBoundingClientRect()
+    if (!pr.width || !pr.height) return []
+    const out = []
+    for (const rect of range.getClientRects()) {
+        if (!rect.width || !rect.height) continue
+        const cx = rect.left + rect.width / 2
+        const cy = rect.top + rect.height / 2
+        if (cx < pr.left || cx > pr.right || cy < pr.top || cy > pr.bottom) continue
+        out.push({
+            x: clamp01((rect.left - pr.left) / pr.width),
+            y: clamp01((rect.top - pr.top) / pr.height),
+            w: clamp01(rect.width / pr.width),
+            h: clamp01(rect.height / pr.height),
+        })
+    }
+    return mergePdfRects(out)
+}
+
+// Whitespace-collapsed view of canonical text with an offset map back to
+// canonical offsets (for search and quote re-anchoring).
+const buildNormalizedText = model => {
+    if (model._normalized) return model._normalized
+    const canon = model.text
+    let text = ''
+    const starts = []
+    const ends = []
+    let i = 0
+    while (i < canon.length) {
+        if (/\s/.test(canon[i])) {
+            let j = i
+            while (j < canon.length && /\s/.test(canon[j])) j++
+            if (text.length) { text += ' '; starts.push(i); ends.push(j) }
+            i = j
+            continue
+        }
+        text += canon[i]
+        starts.push(i)
+        ends.push(i + 1)
+        i++
+    }
+    if (text.endsWith(' ')) { text = text.slice(0, -1); starts.pop(); ends.pop() }
+    model._normalized = { text, starts, ends }
+    return model._normalized
+}
+
+const findNormalizedMatch = (model, needle, nearCanonStart) => {
+    const normNeedle = (needle || '').replace(/\s+/g, ' ').trim()
+    if (!normNeedle) return null
+    const { text, starts, ends } = buildNormalizedText(model)
+    const hay = text.toLowerCase()
+    const needleLower = normNeedle.toLowerCase()
+    const near = Number.isFinite(nearCanonStart) ? nearCanonStart : 0
+    let best = null
+    let idx = hay.indexOf(needleLower)
+    while (idx >= 0) {
+        const canonStart = starts[idx]
+        if (canonStart != null && (!best || Math.abs(canonStart - near) < Math.abs(best.start - near))) {
+            best = { start: canonStart, end: ends[idx + needleLower.length - 1] }
+        }
+        idx = hay.indexOf(needleLower, idx + 1)
+    }
+    return best
+}
+
 const debounce = (fn, wait = 120) => {
     let t
     return (...args) => {
@@ -137,6 +371,13 @@ export class PdfPageStack {
     #pinch = null
     #pinchHoldUntil = 0
     #zoomBadge = null
+    #currentPdfLocation = null
+    #textModels = new Map() // page index -> canonical text model (resolved)
+    #textModelPromises = new Map() // page index -> Promise<model>
+    #pdfAnnotations = new Map() // annotation id -> stored PDF highlight clone
+    #searchToken = 0
+    #searchMatchesByPage = new Map() // page index -> [pdfHit]
+    #flashTimer = null
 
     constructor(containerEl, view, settings, callbacks) {
         this.#container = containerEl
@@ -151,6 +392,10 @@ export class PdfPageStack {
 
     get currentCfi() {
         return this.#currentCfi
+    }
+
+    get pdfLocation() {
+        return this.#currentPdfLocation
     }
 
     get zoom() {
@@ -188,6 +433,13 @@ export class PdfPageStack {
         if (this.#pinch) this.#cancelPinch()
         this.#zoom = 1
         this.#zoomBadge = null
+        this.#currentPdfLocation = null
+        this.#textModels.clear()
+        this.#textModelPromises.clear()
+        this.#pdfAnnotations.clear()
+        this.#searchMatchesByPage.clear()
+        this.#searchToken++
+        if (this.#flashTimer) { clearTimeout(this.#flashTimer); this.#flashTimer = null }
         this.#container.classList.add('is-pdf')
         this.#container.replaceChildren()
         // A previous zoomed session may have left the stage scrolled
@@ -232,9 +484,15 @@ export class PdfPageStack {
             textLayerEl.className = 'textLayer'
             const annotationEl = document.createElement('div')
             annotationEl.className = 'annotationLayer'
-            const overlayer = new Overlayer()
-            overlayer.element.classList.add('pdf-highlight-layer')
-            pageEl.append(canvas, sharpCanvas, textLayerEl, annotationEl, overlayer.element)
+            // Normalized-rect highlight/search overlays (never the vendored
+            // Overlayer: its rects are owner-document viewport coords and
+            // would drift under scroll/zoom in the main document). Rects are
+            // % positioned, so they track every zoom/DPR with no redraw.
+            const highlightLayer = document.createElement('div')
+            highlightLayer.className = 'pdf-highlight-layer'
+            const searchLayer = document.createElement('div')
+            searchLayer.className = 'pdf-highlight-layer pdf-search-layer'
+            pageEl.append(canvas, sharpCanvas, textLayerEl, annotationEl, highlightLayer, searchLayer)
             sectionEl.append(pageEl)
             column.append(sectionEl)
 
@@ -251,7 +509,9 @@ export class PdfPageStack {
                 clipRendering: null,
                 textLayerEl,
                 annotationEl,
-                overlayer,
+                highlightLayer,
+                searchLayer,
+                overlayer: null,
                 textLayer: null,
                 renderTask: null,
                 dims: index === 0 ? firstDims : null,
@@ -426,12 +686,42 @@ export class PdfPageStack {
 
     async #ensureDims(entry) {
         if (entry.dims) return entry.dims
+        let dims
         try {
-            entry.dims = await this.#view.book.getPageDims(entry.index)
+            dims = await this.#view.book.getPageDims(entry.index)
         } catch {
-            entry.dims = entry.estimatedDims || FALLBACK_DIMS
+            dims = entry.estimatedDims || FALLBACK_DIMS
         }
+        this.#setEntryDims(entry, dims)
         return entry.dims
+    }
+
+    // Assign real page dimensions (replacing the page-1-seeded estimate)
+    // through one compensating path. Every first-dims assignment must go
+    // here: a page above the viewport whose reserved height shrinks or
+    // grows shifts all content below it, so scrollTop is adjusted by the
+    // delta — otherwise a page first rendered via the observer (not via
+    // background discovery) silently corrupts the restore position by
+    // up to a page, and the wrong landing is then persisted as truth.
+    #setEntryDims(entry, dims) {
+        if (!entry || !dims || entry.dims === dims) return
+        const container = this.#container
+        const trackAnchor = this.#positioned && !this.#destroyed
+        const beforeTop = trackAnchor ? this.#entryTop(entry) : 0
+        const beforeHeight = trackAnchor ? this.#cssHeight(entry) : 0
+        const scrollTop = trackAnchor ? container.scrollTop : 0
+
+        entry.dims = dims
+        // Keep the foliate section stub's geometry honest for progress.
+        const section = this.#view.book.sections?.[entry.index]
+        if (section) section.size = Math.round(1000 * dims.height / dims.width)
+        this.#applyEntrySize(entry)
+
+        if (!trackAnchor) return
+        const delta = this.#cssHeight(entry) - beforeHeight
+        if (delta && beforeTop + beforeHeight <= scrollTop + 1) {
+            container.scrollTop = scrollTop + delta
+        }
     }
 
     async #discoverDims(nearIndex) {
@@ -462,29 +752,11 @@ export class PdfPageStack {
     }
 
     #applyDiscoveredDims(entry, dims) {
-        const container = this.#container
-        // Where is this page relative to the viewport top, in container
-        // coordinates? Pages ending above it must be compensated if their
-        // reserved height was wrong.
-        const beforeTop = this.#entryTop(entry)
-        const beforeHeight = this.#cssHeight(entry)
-        const scrollTop = container.scrollTop
-
-        entry.dims = dims
-        // Keep the foliate section stub's geometry honest for progress.
-        const section = this.#view.book.sections?.[entry.index]
-        if (section) section.size = Math.round(1000 * dims.height / dims.width)
-        this.#applyEntrySize(entry)
+        this.#setEntryDims(entry, dims)
         if (entry.rendered || entry.rendering) {
             // The bitmap was rendered at the estimated aspect's scale (or
             // is still rendering at it); re-render at the real one.
             this.#renderPage(entry, { force: true }).catch(() => {})
-        }
-
-        if (!this.#positioned || this.#destroyed) return
-        const delta = this.#cssHeight(entry) - beforeHeight
-        if (delta && beforeTop + beforeHeight <= scrollTop + 1) {
-            container.scrollTop = scrollTop + delta
         }
     }
 
@@ -715,6 +987,13 @@ export class PdfPageStack {
 
                 entry.rendered = true
                 entry.lastScale = cssScale * outputScale
+                this.#drawPdfHighlightsForEntry(entry)
+                this.#drawSearchMarksForEntry(entry)
+                // Warm the canonical text cache for this page in the
+                // background so selection anchoring/search on it is fast.
+                if (!this.#textModels.has(entry.index)) {
+                    this.#getPageTextModel(entry.index).catch(() => {})
+                }
                 return entry
             } catch (err) {
                 if (!stale()) {
@@ -910,6 +1189,8 @@ export class PdfPageStack {
         entry.canvas.height = 0
         entry.textLayerEl.replaceChildren()
         entry.annotationEl.replaceChildren()
+        entry.highlightLayer?.replaceChildren()
+        entry.searchLayer?.replaceChildren()
         // Reserved height (pageEl explicit size) is kept, so scroll stays.
     }
 
@@ -931,6 +1212,27 @@ export class PdfPageStack {
                 return this.#withDestOffset(resolved)
             }
             return { index: this.#currentBookIndex }
+        }
+
+        if (target && typeof target === 'object' && target.kind === 'pdf'
+            && typeof target.page === 'number') {
+            const entry = this.#pages[clampIndex(target.page)]
+            if (entry) await this.#ensureDims(entry)
+            if (!entry) return { index: 0 }
+            const y = clamp01(typeof target.y === 'number' ? target.y : 0)
+            return { index: entry.index, offsetPx: y * this.#cssHeight(entry) }
+        }
+
+        if (target && typeof target === 'object' && typeof target.page === 'number'
+            && typeof target.start === 'number' && typeof target.end === 'number') {
+            const entry = this.#pages[clampIndex(target.page)]
+            if (entry) await this.#ensureDims(entry)
+            if (!entry) return { index: 0 }
+            const ry = target.rects?.[0]?.y
+            return {
+                index: entry.index,
+                offsetPx: typeof ry === 'number' ? ry * this.#cssHeight(entry) : 0,
+            }
         }
 
         if (typeof target === 'object' && typeof target.fraction === 'number') {
@@ -1016,7 +1318,10 @@ export class PdfPageStack {
     async #scrollToEntry(entry, offsetPx = 0, smooth = false) {
         await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
         if (this.#destroyed) return
-        const top = this.#entryTop(entry) + Math.max(0, offsetPx || 0) - 8
+        // No cosmetic inset here: a locator's y is saved from scrollTop
+        // verbatim (see #emitProgressFromScroll), so subtracting even a
+        // few px would drift the resume position on every open cycle.
+        const top = this.#entryTop(entry) + Math.max(0, offsetPx || 0)
         this.#container.scrollTo({
             top: Math.max(0, top),
             behavior: smooth ? 'smooth' : 'auto',
@@ -1063,7 +1368,7 @@ export class PdfPageStack {
         const container = this.#container
 
         const reportSelection = () => {
-            requestAnimationFrame(() => {
+            requestAnimationFrame(async () => {
                 if (this.#destroyed) return
                 const sel = document.getSelection()
                 if (!sel || sel.isCollapsed || !sel.rangeCount) {
@@ -1081,17 +1386,32 @@ export class PdfPageStack {
                     this.#callbacks.onSelectionCleared?.()
                     return
                 }
-                let cfi = null
-                try { cfi = this.#view.getCFI(entry.index, range) } catch { /* page CFI below */ }
-                if (!cfi) {
-                    try { cfi = this.#view.getCFI(entry.index) } catch { /* remain null */ }
-                }
+                // PDF anchors are canonical page-text offsets + normalized
+                // rects. No main-document CFI is minted for a PDF selection
+                // (it cannot be resolved after the text layer re-renders);
+                // the DOM range itself is handed to the reader only as an
+                // in-memory popover/lookup anchor and is never persisted.
+                let pdfAnchor = null
+                try { pdfAnchor = await this.#anchorFromRange(range) } catch { pdfAnchor = null }
+                if (this.#destroyed) return
+                try {
+                    const now = document.getSelection()
+                    if (!now || now.isCollapsed || !now.rangeCount) return
+                    const cur = now.getRangeAt(0)
+                    if (cur.startContainer !== range.startContainer
+                        || cur.startOffset !== range.startOffset
+                        || cur.endContainer !== range.endContainer
+                        || cur.endOffset !== range.endOffset) return
+                } catch { return }
                 this.#callbacks.onSelection?.({
                     text,
-                    cfi,
+                    cfi: null,
                     range,
                     doc: document,
                     index: entry.index,
+                    pdfAnchor,
+                    pdfPage: entry.index,
+                    fraction: pdfAnchor ? this.#fractionForAnchor(pdfAnchor) : undefined,
                 })
             })
         }
@@ -1106,7 +1426,15 @@ export class PdfPageStack {
         this.#contextMenuHandler = e => {
             const sel = document.getSelection()
             const text = sel?.toString().replace(/\s+/g, ' ').trim() || ''
-            if (!sel || sel.isCollapsed || !text) return
+            if (!text) {
+                const hit = this.#hitTestPdfHighlight(e.clientX, e.clientY)
+                if (hit) {
+                    e.preventDefault()
+                    this.#openPdfAnnotationHit(hit)
+                }
+                return
+            }
+            if (!sel || sel.isCollapsed) return
             if (!this.#pageEntryForNode(sel.getRangeAt(0).startContainer)) return
             e.preventDefault()
             reportSelection()
@@ -1154,6 +1482,14 @@ export class PdfPageStack {
 
             const sel = document.getSelection()
             if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return
+            // Clicking a persisted PDF highlight opens its annotation
+            // popover (hit-tested against normalized rects; the overlay
+            // itself is pointer-events:none so text selection still works).
+            const hit = this.#hitTestPdfHighlight(e.clientX, e.clientY)
+            if (hit) {
+                this.#openPdfAnnotationHit(hit)
+                return
+            }
             this.#callbacks.onPageClick?.(e)
         }
         container.addEventListener('click', this.#clickHandler, true)
@@ -1601,17 +1937,503 @@ export class PdfPageStack {
         this.#relayout()
     }
 
-    // Custom highlights are not supported for PDFs in this phase (Reader
-    // blocks their creation instead of saving unresolvable CFIs), so the
-    // per-page highlight SVGs stay empty and these are honest no-ops.
-    addAnnotation() {
-        return false
+    // ---- Canonical page text + PDF anchors ----
+    // Canonical text for a page: getTextContent items in order, each item's
+    // str followed by '\n' when hasEOL (mirroring TextLayer's <br>), so DOM
+    // selection offsets and canonical offsets share one coordinate system.
+    async #getPageTextModel(index) {
+        const resolved = this.#textModels.get(index)
+        if (resolved) return resolved
+        let pending = this.#textModelPromises.get(index)
+        if (!pending) {
+            pending = (async () => {
+                const page = await this.#view.book.getPage(index)
+                const { items = [] } = await page.getTextContent()
+                let text = ''
+                const modelItems = []
+                for (const item of items) {
+                    if (!item || item.str === undefined) continue
+                    const start = text.length
+                    text += item.str
+                    if (item.hasEOL) text += '\n'
+                    modelItems.push({
+                        str: item.str, start, end: text.length, hasEOL: !!item.hasEOL,
+                        transform: item.transform, width: item.width, height: item.height,
+                        fontName: item.fontName, dir: item.dir,
+                    })
+                }
+                const model = { page: index, text, items: modelItems, _normalized: null }
+                this.#textModels.set(index, model)
+                return model
+            })()
+            this.#textModelPromises.set(index, pending)
+            pending.catch(() => {
+                if (this.#textModelPromises.get(index) === pending) {
+                    this.#textModelPromises.delete(index)
+                }
+            })
+        }
+        return pending
     }
 
-    deleteAnnotation(cfi) {
-        if (!cfi) return
+    // Match a stored segment against canonical text. Exact offsets win;
+    // otherwise re-anchor by prefix/suffix context, then by the quote
+    // (raw, then whitespace-normalized) closest to the stored start.
+    #matchSegment(model, seg) {
+        if (!model || !seg) return null
+        const canon = model.text
+        const { start, end } = seg
+        if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end >= start
+            && end <= canon.length
+            && (seg.text == null || canon.slice(start, end) === seg.text)) {
+            return { start, end }
+        }
+        const text = seg.text || ''
+        if (text) {
+            const needles = []
+            if (seg.prefix && seg.suffix) needles.push([seg.prefix + text + seg.suffix, seg.prefix.length])
+            if (seg.prefix) needles.push([seg.prefix + text, seg.prefix.length])
+            if (seg.suffix) needles.push([text + seg.suffix, 0])
+            for (const [needle, back] of needles) {
+                const idx = canon.indexOf(needle)
+                if (idx >= 0) return { start: idx + back, end: idx + back + text.length }
+            }
+            let best = null
+            let idx = canon.indexOf(text)
+            while (idx >= 0) {
+                if (!best || Math.abs(idx - start) < Math.abs(best.start - start)) {
+                    best = { start: idx, end: idx + text.length }
+                }
+                idx = canon.indexOf(text, idx + 1)
+            }
+            if (best) return best
+        }
+        return findNormalizedMatch(model, text, start)
+    }
+
+    // Resolve a stored segment to current offsets + (when the page is
+    // rendered) a live DOM range and fresh normalized rects.
+    async #resolveSegment(entry, seg) {
+        if (!entry || !seg) return null
+        let model = null
+        try { model = await this.#getPageTextModel(entry.index) } catch { model = null }
+        const match = model ? this.#matchSegment(model, seg) : null
+        const start = match?.start ?? seg.start
+        const end = match?.end ?? seg.end
+        let range = null
+        let rects = Array.isArray(seg.rects) && seg.rects.length ? seg.rects : null
+        if (entry.rendered && Number.isFinite(start) && Number.isFinite(end)) {
+            range = rangeFromDomOffsets(entry.textLayerEl, start, end)
+            if (range) {
+                const fresh = normalizeRectsFromRange(range, entry.pageEl)
+                if (fresh.length) rects = fresh
+            }
+        }
+        return { start, end, range, rects }
+    }
+
+    async #anchorFromRange(range) {
+        const startEntry = this.#pageEntryForNode(range.startContainer)
+        const endEntry = this.#pageEntryForNode(range.endContainer) || startEntry
+        if (!startEntry) return null
+        const quoteFallback = async entry => {
+            try {
+                await this.#ensureDims(entry)
+                const model = await this.#getPageTextModel(entry.index)
+                const matched = findNormalizedMatch(model, range.toString(), 0)
+                if (!matched) return null
+                const seg = {
+                    page: entry.index, start: matched.start, end: matched.end,
+                    text: model.text.slice(matched.start, matched.end),
+                    prefix: model.text.slice(Math.max(0, matched.start - 32), matched.start),
+                    suffix: model.text.slice(matched.end, matched.end + 32),
+                    rects: normalizeRectsFromRange(range, entry.pageEl),
+                    pageWidthPt: entry.dims?.width, pageHeightPt: entry.dims?.height,
+                    rotation: entry.dims?.rotation || 0, userUnit: entry.dims?.userUnit || 1,
+                }
+                return { ...seg, restText: model.text.slice(seg.start) }
+            } catch { return null }
+        }
+        const segments = []
+        for (let i = startEntry.index; i <= endEntry.index; i++) {
+            const entry = this.#pages[i]
+            if (!entry) continue
+            await this.#ensureDims(entry)
+            const model = await this.#getPageTextModel(entry.index)
+            let segStart = 0
+            let segEnd = model.text.length
+            if (entry.index === startEntry.index) {
+                const off = domOffsetAt(entry.textLayerEl, range.startContainer, range.startOffset)
+                if (off == null) return quoteFallback(startEntry)
+                segStart = off
+            }
+            if (entry.index === endEntry.index) {
+                const off = domOffsetAt(entry.textLayerEl, range.endContainer, range.endOffset)
+                if (off == null) return quoteFallback(startEntry)
+                segEnd = off
+            }
+            if (segEnd < segStart) [segStart, segEnd] = [segEnd, segStart]
+            segments.push({
+                page: entry.index, start: segStart, end: segEnd,
+                text: model.text.slice(segStart, segEnd),
+                prefix: model.text.slice(Math.max(0, segStart - 32), segStart),
+                suffix: model.text.slice(segEnd, segEnd + 32),
+                rects: normalizeRectsFromRange(range, entry.pageEl),
+                pageWidthPt: entry.dims?.width, pageHeightPt: entry.dims?.height,
+                rotation: entry.dims?.rotation || 0, userUnit: entry.dims?.userUnit || 1,
+            })
+        }
+        // A selection can touch a page with no content (start/end exactly on
+        // a boundary). Drop those empty segments so the first real page owns
+        // the annotation and no draw pass retries a rect-less stub forever.
+        const contentSegments = segments.filter(s => s.text || s.rects?.length)
+        if (!contentSegments.length) return null
+        const first = contentSegments[0]
+        const firstModel = await this.#getPageTextModel(first.page)
+        const anchor = { ...first, restText: firstModel.text.slice(first.start) }
+        if (contentSegments.length > 1) anchor.segments = contentSegments
+        return anchor
+    }
+
+    #fractionForAnchor(anchor) {
+        const seg = anchor?.segments?.[0] || anchor
+        if (!seg || typeof seg.page !== 'number') return undefined
+        const y = clamp01(seg.rects?.[0]?.y ?? 0)
+        const total = Math.max(1, this.#totalHeight())
+        let before = 0
         for (const entry of this.#pages) {
-            try { entry.overlayer?.remove(cfi) } catch { /* ignore */ }
+            if (entry.index >= seg.page) break
+            before += this.#slotHeight(entry)
+        }
+        const entry = this.#pages[seg.page]
+        const h = entry ? Math.max(1, this.#cssHeight(entry)) : 1
+        return Math.max(0, Math.min(1, (before + y * h) / total))
+    }
+
+    #annotationSegments(ann) {
+        const base = ann?.anchor
+        if (!base) return []
+        if (Array.isArray(base.segments) && base.segments.length) return base.segments
+        // Return the stored anchor object itself (not a copy) so rects
+        // resolved lazily in #drawPdfHighlightsForEntry stick to it.
+        return [base]
+    }
+
+    #clearFlashMarks() {
+        for (const entry of this.#pages) {
+            entry.searchLayer?.querySelectorAll('.pdf-flash-rect')
+                .forEach(el => el.remove())
+        }
+    }
+
+    #flashRects(entry, rects, kind) {
+        if (!entry?.searchLayer || !rects?.length) return
+        for (const r of rects) {
+            const el = document.createElement('div')
+            el.className = kind === 'search' ? 'pdf-flash-rect pdf-search-flash' : 'pdf-flash-rect'
+            el.style.left = `${clamp01(r.x) * 100}%`
+            el.style.top = `${clamp01(r.y) * 100}%`
+            el.style.width = `${clamp01(r.w) * 100}%`
+            el.style.height = `${clamp01(r.h) * 100}%`
+            entry.searchLayer.append(el)
+        }
+    }
+
+    async goToPdfAnchor(anchor, { select = false, flash = false, searchFlash = false } = {}) {
+        if (this.#destroyed || !anchor) return
+        const segments = Array.isArray(anchor.segments) && anchor.segments.length
+            ? anchor.segments : [anchor]
+        const first = segments[0]
+        const pageIndex = typeof first.page === 'number' ? first.page : anchor.page
+        if (typeof pageIndex !== 'number') return
+        const entry = this.#pages[Math.max(0, Math.min(this.#pages.length - 1, pageIndex))]
+        if (!entry) return
+        this.#isProgrammaticScroll = true
+        try {
+            await this.#ensureDims(entry)
+            this.#applyEntrySize(entry)
+            await this.#renderPage(entry)
+            if (this.#destroyed) return
+            const prev = this.#pages[entry.index - 1]
+            const next = this.#pages[entry.index + 1]
+            if (prev) this.#renderPage(prev).catch(() => {})
+            if (next) this.#renderPage(next).catch(() => {})
+            const resolvedFirst = await this.#resolveSegment(entry, first)
+            const ry = resolvedFirst?.rects?.[0]?.y ?? first.rects?.[0]?.y
+            const offsetPx = typeof ry === 'number' ? ry * this.#cssHeight(entry) : 0
+            await this.#scrollToEntry(entry, offsetPx, false)
+            if (this.#destroyed) return
+            // At pinch zoom the page is wider than the stage; vertical
+            // scrolling alone can leave the target off-screen horizontally.
+            const firstRect = resolvedFirst?.rects?.[0] ?? first.rects?.[0]
+            if (firstRect) this.#scrollToPdfRectX(entry, firstRect)
+            this.#clearFlashMarks()
+            for (const seg of segments) {
+                const segEntry = this.#pages[seg.page] || entry
+                const resolved = seg === first ? resolvedFirst : await this.#resolveSegment(segEntry, seg)
+                const rects = resolved?.rects?.length ? resolved.rects : (seg.rects || [])
+                if (flash || searchFlash) {
+                    this.#flashRects(segEntry, rects, searchFlash ? 'search' : 'nav')
+                }
+                if (select && seg === first && resolved?.range) {
+                    try {
+                        const s = document.getSelection()
+                        s?.removeAllRanges()
+                        s?.addRange(resolved.range)
+                    } catch { /* selection is best-effort */ }
+                }
+            }
+            if (flash || searchFlash) {
+                if (this.#flashTimer) clearTimeout(this.#flashTimer)
+                this.#flashTimer = setTimeout(() => {
+                    this.#flashTimer = null
+                    if (!this.#destroyed) this.#clearFlashMarks()
+                }, 2200)
+            }
+        } finally {
+            setTimeout(() => {
+                this.#isProgrammaticScroll = false
+                if (!this.#destroyed) this.#emitProgressFromScroll()
+            }, 120)
+        }
+    }
+
+    // Centre a normalized page-x rect in the stage when the page overflows
+    // horizontally (zoom > 1). No-op at fit-width, where scrollLeft is 0.
+    #scrollToPdfRectX(entry, rect) {
+        if (!entry || !rect || !(rect.w > 0)) return
+        const container = this.#container
+        const pageRect = entry.pageEl.getBoundingClientRect()
+        const containerRect = container.getBoundingClientRect()
+        if (!pageRect.width) return
+        const pageLeft = pageRect.left - containerRect.left + container.scrollLeft
+        const centre = pageLeft + (rect.x + rect.w / 2) * pageRect.width
+        const maxLeft = Math.max(0, container.scrollWidth - container.clientWidth)
+        const target = centre - container.clientWidth / 2
+        container.scrollLeft = Math.max(0, Math.min(maxLeft, target))
+    }
+
+    async goToPdfHit(hit) {
+        if (!hit) return
+        return this.goToPdfAnchor(
+            { ...hit, segments: [hit] },
+            { select: true, flash: true, searchFlash: true })
+    }
+
+    // ---- PDF highlights (normalized-rect overlay) ----
+    addAnnotation(ann) {
+        if (this.#destroyed || !ann || ann.format !== 'pdf'
+            || ann.type !== 'highlight' || !ann.id) return false
+        let stored
+        try {
+            stored = typeof structuredClone === 'function'
+                ? structuredClone(ann) : JSON.parse(JSON.stringify(ann))
+        } catch { stored = { ...ann } }
+        if (stored.anchor && stored.anchor.page == null && stored.page != null) {
+            stored.anchor.page = stored.page
+        }
+        this.#pdfAnnotations.set(ann.id, stored)
+        const pages = new Set(this.#annotationSegments(stored).map(s => s.page))
+        if (ann.page != null) pages.add(ann.page)
+        for (const page of pages) {
+            const entry = this.#pages[page]
+            if (entry?.rendered) this.#drawPdfHighlightsForEntry(entry)
+        }
+        return true
+    }
+
+    deleteAnnotation(key) {
+        if (!key) return
+        const ann = this.#pdfAnnotations.get(key)
+        if (!ann) return
+        this.#pdfAnnotations.delete(key)
+        const pages = new Set(this.#annotationSegments(ann).map(s => s.page))
+        if (ann.page != null) pages.add(ann.page)
+        for (const page of pages) {
+            const entry = this.#pages[page]
+            if (entry) this.#drawPdfHighlightsForEntry(entry)
+        }
+    }
+
+    #drawPdfHighlightsForEntry(entry) {
+        const layer = entry?.highlightLayer
+        if (!layer) return
+        layer.replaceChildren()
+        const token = entry.token
+        for (const ann of this.#pdfAnnotations.values()) {
+            for (const seg of this.#annotationSegments(ann)) {
+                if (seg.page !== entry.index) continue
+                if (!seg.rects?.length) {
+                    // Rect-less anchor (e.g. migrated by quote): resolve once
+                    // the page/DOM is available, then redraw with fresh rects.
+                    if (!entry.rendered) continue
+                    this.#resolveSegment(entry, seg).then(res => {
+                        if (this.#destroyed || entry.token !== token) return
+                        if (!this.#pdfAnnotations.has(ann.id) || !res?.rects?.length) return
+                        seg.rects = res.rects
+                        this.#drawPdfHighlightsForEntry(entry)
+                    }).catch(() => {})
+                    continue
+                }
+                const bg = hexToRgba(resolvePdfColorHex(ann.color), 0.38)
+                for (const r of seg.rects) {
+                    if (!r || !(r.w > 0) || !(r.h > 0)) continue
+                    const el = document.createElement('div')
+                    el.className = 'pdf-hl-rect'
+                    el.dataset.annId = ann.id
+                    el.style.left = `${clamp01(r.x) * 100}%`
+                    el.style.top = `${clamp01(r.y) * 100}%`
+                    el.style.width = `${clamp01(r.w) * 100}%`
+                    el.style.height = `${clamp01(r.h) * 100}%`
+                    el.style.background = bg
+                    layer.append(el)
+                }
+            }
+        }
+    }
+
+    #drawSearchMarksForEntry(entry) {
+        const layer = entry?.searchLayer
+        if (!layer || !entry.rendered) return
+        layer.querySelectorAll('.pdf-search-mark').forEach(el => el.remove())
+        const hits = this.#searchMatchesByPage.get(entry.index) || []
+        for (const hit of hits) {
+            const range = rangeFromDomOffsets(entry.textLayerEl, hit.start, hit.end)
+            if (!range) continue
+            for (const r of normalizeRectsFromRange(range, entry.pageEl)) {
+                const el = document.createElement('div')
+                el.className = 'pdf-search-mark'
+                el.style.left = `${r.x * 100}%`
+                el.style.top = `${r.y * 100}%`
+                el.style.width = `${r.w * 100}%`
+                el.style.height = `${r.h * 100}%`
+                layer.append(el)
+            }
+        }
+    }
+
+    #hitTestPdfHighlight(clientX, clientY) {
+        for (const entry of this.#pages) {
+            if (!entry.rendered) continue
+            const pr = entry.pageEl.getBoundingClientRect()
+            if (!pr.width || !pr.height) continue
+            if (clientX < pr.left || clientX > pr.right
+                || clientY < pr.top || clientY > pr.bottom) continue
+            const x = (clientX - pr.left) / pr.width
+            const y = (clientY - pr.top) / pr.height
+            const padX = 4 / pr.width
+            const padY = 4 / pr.height
+            const anns = [...this.#pdfAnnotations.values()].reverse()
+            for (const ann of anns) {
+                for (const seg of this.#annotationSegments(ann)) {
+                    if (seg.page !== entry.index) continue
+                    for (const r of seg.rects || []) {
+                        if (x >= r.x - padX && x <= r.x + r.w + padX
+                            && y >= r.y - padY && y <= r.y + r.h + padY) {
+                            let range = null
+                            try { range = rangeFromDomOffsets(entry.textLayerEl, seg.start, seg.end) } catch { range = null }
+                            const rect = range ? range.getBoundingClientRect() : null
+                            return {
+                                annId: ann.id,
+                                range,
+                                doc: document,
+                                rect: rect
+                                    ? { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height }
+                                    : { left: pr.left + r.x * pr.width, top: pr.top + r.y * pr.height, right: pr.left + (r.x + r.w) * pr.width, bottom: pr.top + (r.y + r.h) * pr.height, width: r.w * pr.width, height: r.h * pr.height },
+                            }
+                        }
+                    }
+                }
+            }
+            return null
+        }
+        return null
+    }
+
+    #openPdfAnnotationHit(hit) {
+        if (hit?.annId) {
+            this.#callbacks.onShowPdfAnnotation?.(hit.annId, hit.range, hit.doc, hit.rect)
+        }
+    }
+
+    // ---- PDF search ----
+    // Same yield shapes ReaderController's EPUB path consumes:
+    // {progress} | {index,label,subitems:[{pdfHit,excerpt}]} | 'done'.
+    // Pages are fetched with bounded look-ahead (4) and yielded in order.
+    async *search(query) {
+        const token = ++this.#searchToken
+        this.#searchMatchesByPage.clear()
+        for (const entry of this.#pages) {
+            entry.searchLayer?.querySelectorAll('.pdf-search-mark')
+                .forEach(el => el.remove())
+        }
+        const q = (query || '').replace(/\s+/g, ' ').trim()
+        const total = this.#pages.length
+        if (!q || !total || this.#destroyed) { yield 'done'; return }
+        const qLower = q.toLowerCase()
+        const WINDOW = 4
+        const inflight = new Map()
+        const fetchPage = i => {
+            if (!inflight.has(i)) {
+                inflight.set(i, this.#getPageTextModel(i)
+                    .then(model => ({ i, model }))
+                    .catch(() => ({ i, model: null })))
+            }
+            return inflight.get(i)
+        }
+        for (let i = 0; i < total; i++) {
+            if (this.#destroyed || token !== this.#searchToken) return
+            for (let j = i + 1; j < Math.min(total, i + WINDOW); j++) fetchPage(j)
+            const { model } = await fetchPage(i)
+            inflight.delete(i)
+            if (this.#destroyed || token !== this.#searchToken) return
+            yield { progress: i / total }
+            if (model && model.text) {
+                const { text: normText, starts, ends } = buildNormalizedText(model)
+                const hay = normText.toLowerCase()
+                const hits = []
+                let idx = hay.indexOf(qLower)
+                while (idx >= 0) {
+                    const canonStart = starts[idx]
+                    const canonEnd = ends[idx + qLower.length - 1]
+                    if (canonStart != null && canonEnd != null) {
+                        const preSrc = normText.slice(0, idx)
+                        const postSrc = normText.slice(idx + qLower.length)
+                        const pre = preSrc.length > 50 ? `…${preSrc.slice(-50)}` : preSrc
+                        const post = postSrc.length > 50 ? `${postSrc.slice(0, 50)}…` : postSrc
+                        hits.push({
+                            page: i,
+                            start: canonStart,
+                            end: canonEnd,
+                            text: model.text.slice(canonStart, canonEnd),
+                            excerpt: { pre, match: normText.slice(idx, idx + qLower.length), post },
+                        })
+                    }
+                    idx = hay.indexOf(qLower, idx + 1)
+                }
+                if (hits.length) {
+                    this.#searchMatchesByPage.set(i, hits)
+                    const entry = this.#pages[i]
+                    if (entry?.rendered) this.#drawSearchMarksForEntry(entry)
+                    yield {
+                        index: i,
+                        label: `Page ${i + 1}`,
+                        subitems: hits.map(hit => ({ pdfHit: hit, excerpt: hit.excerpt })),
+                    }
+                }
+            }
+            yield { progress: (i + 1) / total }
+        }
+        if (!this.#destroyed && token === this.#searchToken) yield 'done'
+    }
+
+    clearSearch() {
+        this.#searchToken++
+        this.#searchMatchesByPage.clear()
+        this.#clearFlashMarks()
+        for (const entry of this.#pages) {
+            entry.searchLayer?.querySelectorAll('.pdf-search-mark')
+                .forEach(el => el.remove())
         }
     }
 
@@ -1641,8 +2463,13 @@ export class PdfPageStack {
             before += this.#slotHeight(entry)
         }
         const activeHeight = Math.max(1, this.#cssHeight(active))
-        const localFrac = Math.max(0, Math.min(1, (probeY - activeTop) / activeHeight))
-        const fraction = (before + localFrac * activeHeight) / total
+        // Progress/fraction use the reading probe (100px below the stage
+        // top); the resume locator uses the page fraction at the stage top
+        // so #resolveTarget's `pageTop + y * height` restores exactly what
+        // was saved instead of drifting by the probe offset.
+        const probeFrac = Math.max(0, Math.min(1, (probeY - activeTop) / activeHeight))
+        const locFrac = Math.max(0, Math.min(1, (scrollTop - activeTop) / activeHeight))
+        const fraction = (before + probeFrac * activeHeight) / total
 
         this.#currentBookIndex = active.index
 
@@ -1651,17 +2478,38 @@ export class PdfPageStack {
         // bookmarks keep intra-page precision like the iframe path did.
         let cfi = null
         try { cfi = this.#view.getCFI(active.index) } catch { /* ignore */ }
+        let caretRange = null
         try {
             const containerRect = this.#container.getBoundingClientRect()
             const x = containerRect.left + containerRect.width / 2
             const y = containerRect.top + 100
             const range = document.caretRangeFromPoint?.(x, y)
             if (range && this.#pageEntryForNode(range.startContainer) === active) {
+                caretRange = range
                 const exact = this.#view.getCFI(active.index, range)
                 if (exact) cfi = exact
             }
         } catch { /* fall back to the page CFI */ }
         this.#currentCfi = cfi
+
+        // Page-based locator: the PDF resume/bookmark source of truth.
+        // textOffset is included only when the canonical model for the
+        // active page is already cached (never fetched on scroll).
+        let pdfLocation = null
+        try {
+            let textOffset
+            const model = this.#textModels.get(active.index)
+            if (caretRange && model) {
+                const off = domOffsetAt(active.textLayerEl, caretRange.startContainer, caretRange.startOffset)
+                if (off != null) textOffset = off
+            }
+            pdfLocation = {
+                v: 1, kind: 'pdf', page: active.index,
+                y: Math.round(locFrac * 1e6) / 1e6,
+                ...(textOffset != null ? { textOffset } : {}),
+            }
+        } catch { pdfLocation = null }
+        this.#currentPdfLocation = pdfLocation
 
         let tocItem = null
         let pageItem = null
@@ -1676,6 +2524,7 @@ export class PdfPageStack {
             tocItem,
             pageItem,
             cfi,
+            pdfLocation,
             index: active.index,
             sectionPos: active.index,
             sectionCount: this.#pages.length,
@@ -1726,6 +2575,13 @@ export class PdfPageStack {
             try { entry.clipTask?.cancel() } catch { /* already settled */ }
             try { entry.textLayer?.cancel() } catch { /* already settled */ }
         }
+        this.#textModels.clear()
+        this.#textModelPromises.clear()
+        this.#pdfAnnotations.clear()
+        this.#searchMatchesByPage.clear()
+        this.#searchToken++
+        if (this.#flashTimer) { clearTimeout(this.#flashTimer); this.#flashTimer = null }
+        this.#currentPdfLocation = null
         this.#pages = []
         this.#column = null
         this.#zoomBadge = null

@@ -138,19 +138,28 @@ export const exportNotesMarkdown = (book, annotations) => {
     const highlights = annotations.filter(a => a.type === 'highlight')
     const bookmarks = annotations.filter(a => a.type === 'bookmark')
 
+    const pdfPageOf = a => {
+        if (a.format !== 'pdf') return null
+        const page = a.pdfLocation?.page ?? a.page ?? a.anchor?.page
+            ?? a.anchor?.segments?.[0]?.page
+        return typeof page === 'number' && page >= 0 ? page : null
+    }
     if (highlights.length) {
         lines.push('## Highlights', '')
         for (const h of highlights) {
-            const meta = [h.chapter, h.fraction != null ? `${Math.round(h.fraction * 100)}%` : ''].filter(Boolean).join(' · ')
+            const page = pdfPageOf(h)
+            const meta = [h.chapter, page != null ? `Page ${page + 1}` : '', h.fraction != null ? `${Math.round(h.fraction * 100)}%` : ''].filter(Boolean).join(' · ')
             if (meta) lines.push(`### ${meta}`)
-            lines.push(`> ${h.text.replace(/\n+/g, '\n> ')}`, '')
+            lines.push(`> ${(h.text || '').replace(/\n+/g, '\n> ')}`, '')
             if (h.note) lines.push(h.note, '')
         }
     }
     if (bookmarks.length) {
         lines.push('## Bookmarks', '')
         for (const b of bookmarks) {
-            const pct = b.fraction != null ? ` (${Math.round(b.fraction * 100)}%)` : ''
+            const page = pdfPageOf(b)
+            const parts = [page != null ? `Page ${page + 1}` : '', b.fraction != null ? `${Math.round(b.fraction * 100)}%` : ''].filter(Boolean)
+            const pct = parts.length ? ` (${parts.join(' · ')})` : ''
             lines.push(`- **${b.chapter || 'Bookmark'}**${pct}${b.text ? ` — ${b.text}` : ''}`)
         }
         lines.push('')

@@ -2,7 +2,7 @@ import '../vendor/foliate-js/view.js?v=pdfdom1'
 import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdfdom1'
 import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=pdfdom1'
 import { ContinuousScroller } from './continuous-scroll.js?v=pdfdom1'
-import { PdfPageStack } from './pdf-stack.js?v=pdfdom3'
+import { PdfPageStack, isPdfLocator, pdfLocatorPage } from './pdf-stack.js?v=pdfdom4'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
@@ -12,7 +12,7 @@ import {
 } from './db.js?v=pdfdom1'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=pdfdom1'
+} from './utils.js?v=pdfdom4'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -47,6 +47,7 @@ export class ReaderController {
     #callbacks
     #annotations = []
     #annotationsByCfi = new Map()
+    #annotationsById = new Map()
     #activeSelection = null
     #activeAnnotation = null
     #currentLocation = null
@@ -533,6 +534,10 @@ export class ReaderController {
                 const ann = this.#annotationsByCfi.get(cfi)
                 if (ann) this.#openAnnotationPopover(ann, range, doc)
             },
+            onShowPdfAnnotation: (id, range, doc, rect) => {
+                const ann = this.#annotationsById.get(id)
+                if (ann) this.#openAnnotationPopover(ann, range, doc, rect)
+            },
             onInternalLink: ({ a, href }) => {
                 let prevented = false
                 const fakeEvent = {
@@ -562,6 +567,9 @@ export class ReaderController {
         })
 
         await this.surface.open(startTarget)
+        // Push persisted highlights onto the fresh surface (the PDF stack
+        // filters to format:'pdf' records; ContinuousScroller to CFIs).
+        this.#drawHighlightsForContinuous()
 
         this.#headerScrollCleanup?.()
         this.#lastScrollTop = contEl.scrollTop
@@ -610,9 +618,10 @@ export class ReaderController {
     #drawHighlightsForContinuous() {
         if (!this.surface) return
         for (const ann of this.#annotations) {
-            if (ann.type === 'highlight' && ann.cfi) {
-                this.surface.addAnnotation(ann)
-            }
+            if (ann.type !== 'highlight') continue
+            // Format-aware: PdfPageStack accepts only format:'pdf' records,
+            // ContinuousScroller only CFI records; each ignores the other.
+            if (ann.format === 'pdf' || ann.cfi) this.surface.addAnnotation(ann)
         }
     }
 
@@ -1142,8 +1151,12 @@ export class ReaderController {
                     if (!this.#activeAnnotation) return
                     this.#activeAnnotation.color = btn.dataset.annColor
                     await saveAnnotation(this.#activeAnnotation)
-                    this.view?.addAnnotation({ value: this.#activeAnnotation.cfi, ...this.#activeAnnotation })
-                    this.surface?.addAnnotation(this.#activeAnnotation)
+                    if (this.#activeAnnotation.format === 'pdf') {
+                        this.surface?.addAnnotation(this.#activeAnnotation)
+                    } else {
+                        this.view?.addAnnotation({ value: this.#activeAnnotation.cfi, ...this.#activeAnnotation })
+                        this.surface?.addAnnotation(this.#activeAnnotation)
+                    }
                     this.#renderNotesTab()
                     colorsEl.querySelectorAll('.hl-dot').forEach(d => d.classList.toggle('active', d === btn))
                 })
@@ -1360,7 +1373,8 @@ export class ReaderController {
             document.getElementById('reader-view')?.classList.toggle('pdf-mode', isPdf)
             this.#syncAppearanceUI()
             if (isPdf) {
-                await this.#activateSurface(bookRecord.lastCfi || 0)
+                await this.#migratePdfLegacyAnnotations()
+                await this.#activateSurface(this.#pdfStartTarget(bookRecord))
             } else if (this.settings.layout === 'scrolled' && !view.isFixedLayout) {
                 this.#applyPaginatorStyles()
                 await this.#activateSurface(bookRecord.lastCfi || 0)
@@ -1445,6 +1459,7 @@ export class ReaderController {
         document.getElementById('reader-view')?.classList.remove('pdf-mode')
         this.#syncAppearanceUI()
         this.#annotationsByCfi.clear()
+        this.#annotationsById.clear()
         this.#segments = []
         this.#segmentsExact = []
         this.#chapters = []
@@ -1453,17 +1468,54 @@ export class ReaderController {
 
     #rebuildAnnotationMap() {
         this.#annotationsByCfi.clear()
+        this.#annotationsById.clear()
         for (const a of this.#annotations) {
-            if (a.type === 'highlight' && a.cfi) {
+            if (a.id) this.#annotationsById.set(a.id, a)
+            // CFI keys are EPUB-only; PDF highlights key by id instead.
+            if (a.type === 'highlight' && a.format !== 'pdf' && a.cfi) {
                 this.#annotationsByCfi.set(a.cfi, a)
             }
         }
     }
 
+    #isPdfBook() {
+        return !!this.view?.book?.isPDF
+    }
+
+    // 0-based PDF page for an annotation, or null (EPUB/unknown).
+    #pdfAnnotationPage(ann) {
+        if (!ann) return null
+        const locPage = pdfLocatorPage(ann.pdfLocation)
+        if (locPage != null) return locPage
+        if (typeof ann.page === 'number') return ann.page
+        if (typeof ann.anchor?.page === 'number') return ann.anchor.page
+        if (Array.isArray(ann.anchor?.segments) && typeof ann.anchor.segments[0]?.page === 'number') {
+            return ann.anchor.segments[0].page
+        }
+        return null
+    }
+
+    async #navigateToAnnotation(ann) {
+        if (!ann) return
+        if (ann.format === 'pdf' || (this.#isPdfBook() && this.#pdfAnnotationPage(ann) != null)) {
+            if (ann.type === 'bookmark') {
+                const target = isPdfLocator(ann.pdfLocation) ? ann.pdfLocation
+                    : { v: 1, kind: 'pdf', page: this.#pdfAnnotationPage(ann), y: 0 }
+                if (this.surface?.goTo) await this.surface.goTo(target, false)
+            } else if (ann.anchor && this.surface?.goToPdfAnchor) {
+                await this.surface.goToPdfAnchor(ann.anchor, { flash: true })
+            } else if (ann.cfi) {
+                await this.#navigateTo(ann.cfi)
+            }
+            return
+        }
+        if (ann.cfi) await this.#navigateTo(ann.cfi)
+    }
+
     #drawAllHighlights() {
-        if (!this.view) return
+        if (!this.view || this.#isPdfBook()) return
         for (const ann of this.#annotations) {
-            if (ann.type === 'highlight' && ann.cfi) {
+            if (ann.type === 'highlight' && ann.format !== 'pdf' && ann.cfi) {
                 this.view.addAnnotation({ value: ann.cfi, ...ann }).catch(() => {})
             }
         }
@@ -1657,14 +1709,91 @@ export class ReaderController {
         }
     }
 
+    // PDF resume target: locator first (source of truth), then the legacy
+    // fake-CFI page index, then the fraction cache. EPUBs never enter here.
+    #pdfStartTarget(bookRecord) {
+        if (isPdfLocator(bookRecord.pdfLocation)) return bookRecord.pdfLocation
+        if (bookRecord.lastCfi) {
+            try {
+                const resolved = this.view?.resolveCFI?.(bookRecord.lastCfi)
+                const pageCount = this.view?.book?.pageCount
+                if (resolved && typeof resolved.index === 'number'
+                    && resolved.index >= 0
+                    && (typeof pageCount !== 'number' || resolved.index < pageCount)) {
+                    return { v: 1, kind: 'pdf', page: resolved.index, y: 0 }
+                }
+            } catch { /* fall through to fraction */ }
+        }
+        if (typeof bookRecord.fraction === 'number' && bookRecord.fraction > 0) {
+            return { fraction: bookRecord.fraction }
+        }
+        return 0
+    }
+
+    // Migrate legacy PDF bookmarks/highlights (fake spine CFI -> page
+    // locator / page+quote anchor) once, archiving the old CFI. EPUB
+    // annotations are untouched. A highlight migrates only when its CFI
+    // resolves to an in-range page and it carries quote text; the anchor
+    // starts rect-less (start/end 0) and PdfPageStack re-anchors it by
+    // exact-then-normalized quote match on that page, drawing nothing
+    // (never a wrong location) when the quote cannot be found.
+    async #migratePdfLegacyAnnotations() {
+        const pageCount = this.view?.book?.pageCount
+        let changed = false
+        for (const ann of this.#annotations) {
+            if (ann.format === 'pdf' || !ann.cfi) continue
+            if (ann.type !== 'bookmark' && ann.type !== 'highlight') continue
+            if (ann.type === 'highlight' && !ann.text?.trim()) continue
+            let page = null
+            try {
+                const resolved = this.view?.resolveCFI?.(ann.cfi)
+                if (resolved && typeof resolved.index === 'number') page = resolved.index
+            } catch { page = null }
+            if (page == null || page < 0) continue
+            if (typeof pageCount === 'number' && page >= pageCount) continue
+            ann.format = 'pdf'
+            ann.schemaV = 1
+            ann.page = page
+            ann.pdfLocation = { v: 1, kind: 'pdf', page, y: 0 }
+            if (ann.type === 'highlight') {
+                ann.anchor = { page, start: 0, end: 0, text: ann.text, rects: [] }
+            }
+            ann.legacyCfi = ann.cfi
+            ann.cfi = null
+            changed = true
+            try { await saveAnnotation(ann) } catch { /* in-memory migration still applies */ }
+        }
+        if (changed) {
+            this.#rebuildAnnotationMap()
+            // The notes tab was rendered before this migration ran; repaint
+            // it so migrated bookmarks show their Page label immediately.
+            this.#renderNotesTab()
+        }
+    }
+
     async #persistProgress() {
         if (!this.bookRecord?.id || !this.#currentLocation) return
         const { cfi, fraction, tocItem } = this.#currentLocation
         const patch = {
-            lastCfi: cfi || this.bookRecord.lastCfi,
             fraction: typeof fraction === 'number' && !Number.isNaN(fraction) ? fraction : (this.bookRecord.fraction || 0),
             chapterTitle: tocItem?.label?.trim() || this.bookRecord.chapterTitle || '',
             lastOpenedAt: Date.now(),
+        }
+        if (this.#isPdfBook()) {
+            // pdfLocation is the source of truth; lastCfi was a fake spine
+            // CFI for PDFs and is archived (once) then cleared.
+            const loc = this.#currentLocation.pdfLocation
+            if (isPdfLocator(loc)) {
+                patch.pdfLocation = loc
+                if (this.bookRecord.lastCfi && !this.bookRecord.legacyPdfCfi) {
+                    patch.legacyPdfCfi = this.bookRecord.lastCfi
+                }
+                // Only a valid locator may retire the legacy CFI; otherwise
+                // keep it so resume can still fall back to it.
+                patch.lastCfi = null
+            }
+        } else {
+            patch.lastCfi = cfi || this.bookRecord.lastCfi
         }
         Object.assign(this.bookRecord, patch)
         await updateBookProgress(this.bookRecord.id, patch)
@@ -1984,6 +2113,13 @@ export class ReaderController {
 
     // ---- Bookmarks & Highlights ----
     #findCurrentBookmark() {
+        if (this.#isPdfBook()) {
+            const page = pdfLocatorPage(this.#currentLocation?.pdfLocation)
+                ?? this.#currentLocation?.index
+            if (page == null) return null
+            return this.#annotations.find(a =>
+                a.type === 'bookmark' && this.#pdfAnnotationPage(a) === page) || null
+        }
         const curCfi = this.#currentLocation?.cfi
         const curFrac = this.#currentLocation?.fraction
         if (!curCfi) return null
@@ -2003,7 +2139,42 @@ export class ReaderController {
     }
 
     async #toggleBookmark() {
-        if (!this.bookRecord?.id || !this.#currentLocation?.cfi) return
+        if (!this.bookRecord?.id) return
+        if (!this.#isPdfBook() && !this.#currentLocation?.cfi) return
+        if (this.#isPdfBook()) {
+            const loc = this.#currentLocation?.pdfLocation
+            const page = pdfLocatorPage(loc) ?? this.#currentLocation?.index
+            if (page == null) return
+            const existing = this.#findCurrentBookmark()
+            if (existing) {
+                await this.#removeAnnotation(existing)
+                this.#callbacks.onToast('Bookmark removed')
+            } else {
+                const ann = {
+                    id: uid(),
+                    bookId: this.bookRecord.id,
+                    type: 'bookmark',
+                    format: 'pdf',
+                    schemaV: 1,
+                    page,
+                    pdfLocation: isPdfLocator(loc) ? loc : { v: 1, kind: 'pdf', page, y: 0 },
+                    cfi: null,
+                    chapter: this.#currentLocation.tocItem?.label?.trim() || 'Bookmark',
+                    fraction: this.#currentLocation.fraction ?? 0,
+                    text: '',
+                    note: '',
+                    createdAt: Date.now(),
+                }
+                await saveAnnotation(ann)
+                this.#annotations.push(ann)
+                this.#annotations.sort((a, b) => (a.fraction ?? 0) - (b.fraction ?? 0))
+                this.#rebuildAnnotationMap()
+                this.#updateBookmarkButton()
+                this.#renderNotesTab()
+                this.#callbacks.onToast('Page bookmarked')
+            }
+            return
+        }
         const existing = this.#findCurrentBookmark()
         if (existing) {
             await this.#removeAnnotation(existing)
@@ -2097,11 +2268,44 @@ export class ReaderController {
         const sel = this.#activeSelection
         if (!sel || !this.bookRecord?.id) return
         if (this.view?.book?.isPDF) {
-            // Honest failure instead of saving a CFI the PDF surface
-            // cannot resolve back to a highlight. (Visibility of the
-            // highlight controls is also removed by .pdf-mode CSS.)
-            this.#callbacks.onToast('Highlights are not supported in PDFs yet')
+            const anchor = sel.pdfAnchor
+            if (!anchor) {
+                this.#callbacks.onToast('Could not capture this PDF selection position')
+                this.#hideSelectionPopover()
+                return
+            }
+            const ann = {
+                id: uid(),
+                bookId: this.bookRecord.id,
+                type: 'highlight',
+                format: 'pdf',
+                schemaV: 1,
+                page: anchor.page,
+                anchor,
+                pdfLocation: { v: 1, kind: 'pdf', page: anchor.page, y: anchor.rects?.[0]?.y ?? 0 },
+                cfi: null,
+                text: sel.text,
+                note: '',
+                color: colorId || 'blue',
+                chapter: this.#currentLocation?.tocItem?.label?.trim() || '',
+                fraction: typeof sel.fraction === 'number' ? sel.fraction : (this.#currentLocation?.fraction ?? 0),
+                createdAt: Date.now(),
+            }
+            const savedRange = sel.range
+            const savedDoc = sel.doc
+            await saveAnnotation(ann)
+            this.#annotations.push(ann)
+            this.#annotations.sort((a, b) => (a.fraction ?? 0) - (b.fraction ?? 0))
+            this.#rebuildAnnotationMap()
+            this.surface?.addAnnotation(ann)
+            this.#deselectAll()
             this.#hideSelectionPopover()
+            this.#renderNotesTab()
+            if (openNoteAfter) {
+                this.#openAnnotationPopover(ann, savedRange, savedDoc)
+            } else {
+                this.#callbacks.onToast('Highlight saved')
+            }
             return
         }
 
@@ -2139,7 +2343,7 @@ export class ReaderController {
         }
     }
 
-    #openAnnotationPopover(ann, range, docOverride = null) {
+    #openAnnotationPopover(ann, range, docOverride = null, anchorRect = null) {
         const pop = document.getElementById('annotation-popover')
         if (!pop) return
         this.#hideSelectionPopover()
@@ -2161,6 +2365,10 @@ export class ReaderController {
             this.#annotationAnchorRect = rect
             this.#annotationAnchorRange = { doc, range }
             this.#positionPopover(pop, rect)
+        } else if (anchorRect) {
+            this.#annotationAnchorRect = anchorRect
+            this.#annotationAnchorRange = null
+            this.#positionPopover(pop, anchorRect)
         } else {
             this.#annotationAnchorRect = null
             this.#annotationAnchorRange = null
@@ -2183,7 +2391,9 @@ export class ReaderController {
         await deleteAnnotation(ann.id)
         this.#annotations = this.#annotations.filter(a => a.id !== ann.id)
         this.#rebuildAnnotationMap()
-        if (ann.type === 'highlight' && ann.cfi) {
+        if (ann.format === 'pdf') {
+            this.surface?.deleteAnnotation(ann.id)
+        } else if (ann.type === 'highlight' && ann.cfi) {
             this.view?.deleteAnnotation({ value: ann.cfi })
             this.surface?.deleteAnnotation(ann.cfi)
         }
@@ -2210,7 +2420,9 @@ export class ReaderController {
 
         listEl.innerHTML = this.#annotations.map(ann => {
             const pct = ann.fraction != null ? percentFmt.format(ann.fraction) : ''
-            const meta = [ann.chapter, pct].filter(Boolean).join(' · ')
+            const pdfPage = this.#pdfAnnotationPage(ann)
+            const pageLabel = ann.format === 'pdf' && pdfPage != null ? `Page ${pdfPage + 1}` : ''
+            const meta = [ann.chapter, pageLabel, pct].filter(Boolean).join(' · ')
             if (ann.type === 'bookmark') {
                 return `
                     <div class="note-item note-bookmark" data-note-id="${escapeHtml(ann.id)}">
@@ -2219,7 +2431,7 @@ export class ReaderController {
                                 <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M5 3h14v18l-7-4-7 4V3z"/></svg>
                                 Bookmark
                             </span>
-                            <span class="note-meta">${escapeHtml(pct)}</span>
+                            <span class="note-meta">${escapeHtml([pageLabel, pct].filter(Boolean).join(' · '))}</span>
                             <button type="button" class="note-del-btn" data-del-note="${escapeHtml(ann.id)}" title="Delete">&times;</button>
                         </div>
                         <div class="note-bm-title">${escapeHtml(ann.chapter || 'Saved position')}</div>
@@ -2245,8 +2457,8 @@ export class ReaderController {
             const ann = this.#annotations.find(a => a.id === id)
             el.addEventListener('click', e => {
                 if (e.target.closest('.note-del-btn')) return
-                if (ann?.cfi) {
-                    this.#navigateTo(ann.cfi)
+                if (ann) {
+                    this.#navigateToAnnotation(ann).catch(err => console.error(err))
                     if (window.innerWidth < 900) this.closeDrawer()
                 }
             })
@@ -2273,21 +2485,12 @@ export class ReaderController {
 
     // ---- Search ----
     async #runSearch(query) {
-        if (this.view?.book?.isPDF) {
-            // foliate-view search would iterate sections with no
-            // createDocument and report a false "0 matches"; say so plainly.
-            const statusEl = document.getElementById('search-status')
-            const progressEl = document.getElementById('search-progress-bar')
-            if (statusEl) statusEl.textContent = 'Search is not supported for PDFs yet.'
-            if (progressEl) progressEl.hidden = true
-            return
-        }
         const statusEl = document.getElementById('search-status')
         const progressEl = document.getElementById('search-progress-bar')
         const resultsEl = document.getElementById('search-results')
         const clearBtn = document.getElementById('book-search-clear')
 
-        if (!query || !this.view) {
+        if (!query || !this.view || (this.view?.book?.isPDF && !this.surface)) {
             this.#clearSearch()
             return
         }
@@ -2304,11 +2507,15 @@ export class ReaderController {
         let totalMatches = 0
         try {
             const theme = THEMES[this.settings.theme] || THEMES.light
-            for await (const res of this.view.search({
-                query,
-                draw: Overlayer.outline,
-                drawOptions: { color: theme.accent, width: 2 },
-            })) {
+            const isPdf = !!this.view?.book?.isPDF
+            const results = isPdf
+                ? this.surface.search(query)
+                : this.view.search({
+                    query,
+                    draw: Overlayer.outline,
+                    drawOptions: { color: theme.accent, width: 2 },
+                })
+            for await (const res of results) {
                 if (token !== this.#searchToken) return
                 if (res === 'done') break
                 if (res.progress != null && progressEl) {
@@ -2332,7 +2539,9 @@ export class ReaderController {
                         const { pre = '', match = '', post = '' } = item.excerpt || {}
                         btn.innerHTML = `${escapeHtml(pre)}<mark>${escapeHtml(match)}</mark>${escapeHtml(post)}`
                         btn.addEventListener('click', () => {
-                            if (this.isContinuousMode) {
+                            if (item.pdfHit) {
+                                this.surface?.goToPdfHit(item.pdfHit)
+                            } else if (this.isContinuousMode) {
                                 this.surface.goTo(item.cfi, true)
                             } else {
                                 this.view?.select(item.cfi)
@@ -2360,7 +2569,8 @@ export class ReaderController {
 
     #clearSearch() {
         this.#searchToken++
-        this.view?.clearSearch()
+        if (this.view?.book?.isPDF) this.surface?.clearSearch?.()
+        else this.view?.clearSearch()
         const statusEl = document.getElementById('search-status')
         const progressEl = document.getElementById('search-progress-bar')
         const resultsEl = document.getElementById('search-results')
