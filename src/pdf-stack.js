@@ -1,4 +1,4 @@
-import { HIGHLIGHT_COLORS } from './themes.js?v=pdfdom1'
+import { HIGHLIGHT_COLORS } from './themes.js?v=pdfdom46'
 
 // First-class PDF surface: a single scroll container holding one
 // main-DOM <section> per PDF page (canvas + TextLayer + AnnotationLayer
@@ -88,6 +88,59 @@ export const isPdfLocator = loc =>
 export const pdfLocatorPage = loc => (isPdfLocator(loc) ? loc.page : null)
 
 const clamp01 = v => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0))
+
+// ---- AI book-agent context ----
+// Public API used by the browser-only AI agent to read the current book
+// without touching the reader UI. All page indexes are zero-based, matching
+// PdfPageStack's book index, getPageText() and the PDF locator.
+const AI_PAGE_TEXT_MAX_CHARS = 8000
+const AI_CONTEXT_TEXT_MAX_CHARS = 7000
+const AI_SEARCH_LIMIT = 8
+const AI_SEARCH_CONCURRENCY = 4
+const AI_SEARCH_EXCERPT_RADIUS = 90
+const AI_TOC_MAX_ITEMS = 500
+const AI_TOC_LABEL_MAX_CHARS = 240
+const AI_TOC_CONCURRENCY = 4
+
+// Collapse a metadata value (string, language map, contributor object or
+// array of any of those) into plain text.
+const aiPlainText = value => {
+    if (value == null) return ''
+    if (typeof value === 'string') return value
+    if (typeof value === 'number') return String(value)
+    if (Array.isArray(value)) {
+        return value.map(aiPlainText).filter(Boolean).join(', ')
+    }
+    if (typeof value === 'object') {
+        if (typeof value.name === 'string') return value.name
+        for (const candidate of Object.values(value)) {
+            const text = aiPlainText(candidate)
+            if (text) return text
+        }
+    }
+    return ''
+}
+
+const aiCleanLabel = value => aiPlainText(value)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, AI_TOC_LABEL_MAX_CHARS)
+
+const aiMaxChars = (value, fallback) => {
+    if (value == null) return fallback
+    const n = Number(value)
+    return Number.isFinite(n) ? Math.max(0, Math.floor(n)) : fallback
+}
+
+// Context snippet for a match in whitespace-collapsed text. The match itself
+// is kept verbatim; ellipses mark clipped edges.
+const aiExcerpt = (text, index, length, radius = AI_SEARCH_EXCERPT_RADIUS) => {
+    const start = Math.max(0, index - radius)
+    const end = Math.min(text.length, index + length + radius)
+    const lead = start > 0 ? '…' : ''
+    const trail = end < text.length ? '…' : ''
+    return `${lead}${text.slice(start, end)}${trail}`
+}
 
 const LEGACY_PDF_HL_COLORS = { amber: 'gold', sage: 'green', sky: 'blue', rose: 'rose' }
 const resolvePdfColorHex = id =>
@@ -287,9 +340,25 @@ const buildNormalizedText = model => {
         i++
     }
     if (text.endsWith(' ')) { text = text.slice(0, -1); starts.pop(); ends.pop() }
-    model._normalized = { text, starts, ends }
+    model._normalized = { text, starts, ends, lower: null }
     return model._normalized
 }
+
+// Case-fold one code point at a time, keeping the original character when
+// its lowercase form changes length (e.g. Turkish İ). This keeps indexes in
+// the lower-cased search text aligned with starts/ends for excerpt mapping.
+const stableLower = value => {
+    let out = ''
+    for (const ch of String(value)) {
+        const lower = ch.toLowerCase()
+        out += lower.length === ch.length ? lower : ch
+    }
+    return out
+}
+
+// Lower-cased normalized text, cached on the model for repeated searches.
+const buildNormalizedLower = normalized =>
+    normalized.lower || (normalized.lower = stableLower(normalized.text))
 
 const findNormalizedMatch = (model, needle, nearCanonStart) => {
     const normNeedle = (needle || '').replace(/\s+/g, ' ').trim()
@@ -356,6 +425,33 @@ export class PdfPageStack {
     #selectHandler = null
     #isProgrammaticScroll = false
     #currentBookIndex = 0
+    // Frozen scroll anchor captured in stable layout (see
+    // #captureScrollAnchor): { kind, pageIndex, canonOffset?, lineFrac?,
+    // pageFrac?, viewportDy?, gapOffset?, absScrollTop?, scrollTopAtCapture }.
+    // Identity is a page index + canonical text offset; geometry is only
+    // ever measured from live fractional rects, never cumulative tops.
+    #scrollAnchor = null
+    #anchorApplyDepth = 0
+    #anchorFrozen = false
+    #lastAnchorRestoreTop = null
+    #anchorCaptureRaf = 0
+    // Fractional column width at which the anchor was last captured/
+    // restored. Settle recapture compares against this so sub-guard
+    // width steps can never be baked into the anchor identity.
+    #anchorAppliedWidth = 0
+    // Bottom-intent pin: while true, the reader is glued to maxScroll
+    // across height changes (header auto-hide) that trigger no width
+    // relayout. Cleared only by explicit user scroll input (or
+    // open/goTo/zoom); see #captureScrollAnchor pin bookkeeping.
+    #bottomPinned = false
+    #bottomPinUserAction = false
+    #bottomPinMaxScroll = null
+    #containerResizeObs = null
+    #bottomPinWheelHandler = null
+    #bottomPinTouchStartHandler = null
+    #bottomPinTouchMoveHandler = null
+    #bottomPinKeyHandler = null
+    #bottomPinTouchY = null
     #currentCfi = null
     #destroyed = false
     #positioned = false
@@ -383,6 +479,8 @@ export class PdfPageStack {
     #searchToken = 0
     #searchMatchesByPage = new Map() // page index -> [pdfHit]
     #flashTimer = null
+    #aiSearchToken = 0 // cancels superseded AI text searches only
+    #aiTocPages = new Map() // TOC href -> zero-based page index (or null)
 
     constructor(containerEl, view, settings, callbacks) {
         this.#container = containerEl
@@ -445,6 +543,13 @@ export class PdfPageStack {
         this.#pdfAnnotations.clear()
         this.#searchMatchesByPage.clear()
         this.#searchToken++
+        this.#aiSearchToken++
+        this.#aiTocPages.clear()
+        this.#scrollAnchor = null
+        this.#anchorFrozen = false
+        this.#lastAnchorRestoreTop = null
+        this.#anchorAppliedWidth = 0
+        this.#clearBottomPin()
         if (this.#flashTimer) { clearTimeout(this.#flashTimer); this.#flashTimer = null }
         this.#container.classList.add('is-pdf')
         this.#container.replaceChildren()
@@ -558,11 +663,44 @@ export class PdfPageStack {
         this.#resizeObs = new ResizeObserver(() => this.#relayout())
         this.#resizeObs.observe(column)
 
+        // Height-only changes (header auto-hide: clientHeight 800<->752)
+        // never reach #relayout, yet move maxScroll under a pinned
+        // bottom. Re-assert max here; assigning scrollTop does not
+        // resize the container, so this cannot loop. Width changes also
+        // fire this observer, but the column-RO bottom restore targets
+        // the same maxScroll — idempotent, no fight.
+        this.#containerResizeObs?.disconnect()
+        this.#containerResizeObs = new ResizeObserver(() => {
+            if (this.#destroyed || !this.#bottomPinned
+                || this.#bottomPinUserAction || this.#isProgrammaticScroll
+                || this.#anchorApplyDepth > 0 || !this.#positioned) return
+            const max = this.#maxScrollNow()
+            if (Math.abs(this.#container.scrollTop - max) > 0.5) {
+                this.#container.scrollTop = max
+                this.#lastAnchorRestoreTop = this.#container.scrollTop
+            }
+            this.#bottomPinMaxScroll = max
+        })
+        this.#containerResizeObs.observe(this.#container)
+
         this.#resizeHandler = () => this.#relayout()
         window.addEventListener('resize', this.#resizeHandler)
 
         const reportScroll = debounce(() => {
             if (this.#destroyed || this.#isProgrammaticScroll) return
+            if (this.#anchorApplyDepth > 0) return
+            // Refresh the frozen anchor at the reader's settled position,
+            // unless a relayout restore is still holding it at the exact
+            // restored scrollTop (mid-animation): then the anchor identity
+            // must not be re-derived from the new layout.
+            const atRestore = this.#anchorFrozen
+                && this.#lastAnchorRestoreTop != null
+                && Math.abs(this.#container.scrollTop
+                    - this.#lastAnchorRestoreTop) <= 2
+            if (!atRestore) {
+                this.#anchorFrozen = false
+                this.#captureScrollAnchor({ force: true })
+            }
             // Free far canvases promptly after fast scrolls and keep the
             // sharp overlay covering the visible region at high zoom.
             // Both are no-ops while a pinch preview is transforming.
@@ -574,6 +712,25 @@ export class PdfPageStack {
             if (this.#destroyed) return
             this.#callbacks.onScrollStart?.()
             reportScroll()
+            // Capture on the next frame so a resize landing right after a
+            // scroll (before the 90ms settle) still has a fresh anchor.
+            // #captureScrollAnchor itself skips programmatic restores,
+            // frozen relayout restores, and pinch previews.
+            if (!this.#anchorCaptureRaf && !this.#isProgrammaticScroll
+                && this.#anchorApplyDepth === 0) {
+                this.#anchorCaptureRaf = requestAnimationFrame(() => {
+                    this.#anchorCaptureRaf = 0
+                    if (this.#destroyed || this.#isProgrammaticScroll) return
+                    const atRestore = this.#anchorFrozen
+                        && this.#lastAnchorRestoreTop != null
+                        && Math.abs(this.#container.scrollTop
+                            - this.#lastAnchorRestoreTop) <= 2
+                    if (!atRestore) {
+                        this.#anchorFrozen = false
+                        this.#captureScrollAnchor({ force: true })
+                    }
+                })
+            }
         }
         this.#container.addEventListener('scroll', this.#scrollHandler, { passive: true })
 
@@ -597,6 +754,8 @@ export class PdfPageStack {
             await this.#scrollToEntry(startEntry, resolved.offsetPx || 0, false)
         }
         this.#positioned = true
+        this.#anchorFrozen = false
+        this.#captureScrollAnchor({ force: true })
         this.#emitProgressFromScroll()
 
         // Discover the rest of the geometry without blocking on it:
@@ -607,6 +766,8 @@ export class PdfPageStack {
                 // Dimension corrections can adjust scrollTop; republish the
                 // location so the chapter label matches the restored page.
                 if (!this.#destroyed && this.#positioned) {
+                    this.#anchorFrozen = false
+                    this.#captureScrollAnchor({ force: true })
                     this.#emitProgressFromScroll()
                 }
             })
@@ -720,17 +881,34 @@ export class PdfPageStack {
         const container = this.#container
         const trackAnchor = this.#positioned && !this.#destroyed
         const beforeTop = trackAnchor ? this.#entryTop(entry) : 0
-        const beforeHeight = trackAnchor ? this.#cssHeight(entry) : 0
+        // Live fractional height: the delta must match the box the browser
+        // actually reserved, not an integer-width estimate.
+        const beforeHeight = trackAnchor
+            ? entry.pageEl.getBoundingClientRect().height : 0
         const scrollTop = trackAnchor ? container.scrollTop : 0
 
         entry.dims = dims
+        // CRITICAL: a frozen anchor on this page stores lineFrac/pageFrac
+        // relative to the OLD aspect box. Applying the stale fraction to
+        // the corrected box on the next relayout restore would jump by
+        // the aspect delta (10-30% on mixed-size books). Invalidate;
+        // the next stable-layout capture re-derives it. Anchors on other
+        // pages are unaffected (their restore uses live rects, which
+        // already include this page's new height).
+        if (this.#scrollAnchor
+            && this.#scrollAnchor.pageIndex === entry.index) {
+            this.#scrollAnchor = null
+            this.#anchorFrozen = false
+            this.#lastAnchorRestoreTop = null
+        }
         // Keep the foliate section stub's geometry honest for progress.
         const section = this.#view.book.sections?.[entry.index]
         if (section) section.size = Math.round(1000 * dims.height / dims.width)
         this.#applyEntrySize(entry)
 
         if (!trackAnchor) return
-        const delta = this.#cssHeight(entry) - beforeHeight
+        const afterHeight = entry.pageEl.getBoundingClientRect().height
+        const delta = afterHeight - beforeHeight
         if (delta && beforeTop + beforeHeight <= scrollTop + 1) {
             container.scrollTop = scrollTop + delta
         }
@@ -779,11 +957,56 @@ export class PdfPageStack {
         return rect.top - containerRect.top + this.#container.scrollTop
     }
 
+    #columnRectWidth() {
+        return this.#column?.getBoundingClientRect().width || 0
+    }
+
+    #maxScrollNow() {
+        const container = this.#container
+        return Math.max(0, container.scrollHeight - container.clientHeight)
+    }
+
+    #clearBottomPin() {
+        this.#bottomPinned = false
+        this.#bottomPinUserAction = false
+        this.#bottomPinMaxScroll = null
+    }
+
     #relayout() {
         if (this.#destroyed || !this.#column || !this.#pages.length) return
-        const anchor = this.#positioned ? this.#captureAnchor() : null
+        // The DOM has already reflowed by the time a ResizeObserver or
+        // window resize callback runs, so identity must come from the
+        // anchor captured in the previous stable layout — never re-derived
+        // from the post-reflow DOM or from scrollTop arithmetic. The
+        // anchor stays frozen for the whole resize sequence; restore is
+        // absolute (live page rect + line fraction + viewport delta), so
+        // repeated callbacks converge instead of accumulating error.
+        // Programmatic scrolls (goTo) own the destination: skip restore
+        // while one is in flight and capture fresh when it lands.
+        let anchor = this.#positioned && !this.#isProgrammaticScroll
+            ? this.#scrollAnchor : null
+        if (anchor && this.#bottomPinned && !this.#bottomPinUserAction) {
+            // Bottom intent outranks a momentarily reclassified frozen
+            // anchor (height change between capture and relayout).
+            anchor = {
+                kind: 'bottom',
+                scrollTopAtCapture: this.#container.scrollTop,
+                rectWidth: anchor.rectWidth,
+            }
+        } else if (anchor && !this.#anchorFrozen
+            && Math.abs(this.#container.scrollTop
+                - (anchor.scrollTopAtCapture ?? -1)) > 2) {
+            // A scroll landed since the last stable capture but has not
+            // been captured yet (same-task scrollTop write + resize), or
+            // the browser clamped scrollTop on reflow. The frozen
+            // identity is stale: do not restore it (that would yank the
+            // reader backwards) and do not capture here (this layout is
+            // already the new one). The settle timer recaptures.
+            anchor = null
+        }
         this.#applyColumnWidth()
-        const width = this.#column.clientWidth
+        // Fractional used width, for the change guard only (never geometry).
+        const width = this.#column.getBoundingClientRect().width
         const dpr = devicePixelRatio || 1
         const gap = this.#measureGap()
         const gapChanged = gap !== this.#gapPx
@@ -792,8 +1015,13 @@ export class PdfPageStack {
         // Check for an actual change BEFORE touching any gesture: a
         // zoom commit claims the new width in advance, so the column's
         // ResizeObserver (and any no-op relayout) fires during the next
-        // pinch with unchanged metrics and must not cancel it.
-        if (Math.abs(width - this.#lastColumnWidth) < 0.5
+        // pinch with unchanged metrics and must not cancel it. Threshold
+        // is one LayoutUnit (1/64px): drawer/dock steps can be ~0.16px,
+        // and skipping restore on them while preserving numeric
+        // scrollTop shifts every above-anchor page by that fraction —
+        // the settle recapture must never bake that shift in (see the
+        // settle timer's restore-before-recapture check).
+        if (Math.abs(width - this.#lastColumnWidth) < 1 / 64
             && dpr === this.#lastDpr && !gapChanged) return
         // A real layout change (window resize, preset, sidebar) invalidates
         // the gesture's client-space snapshot; drop the preview instead of
@@ -810,38 +1038,362 @@ export class PdfPageStack {
         for (const entry of this.#pages) {
             if (entry.rendered || entry.rendering) this.#applyEntrySize(entry)
         }
-        if (anchor) this.#restoreAnchor(anchor)
+        // Restore ONLY here: after the width-change guard, pinch/wheel
+        // cancel, column claim, and mounted-entry --scale-factor updates.
+        // The bottom-edge rAF re-assert inside #restoreScrollAnchor is
+        // guarded by #lastAnchorRestoreTop so a user scroll wins.
+        if (anchor) {
+            this.#anchorFrozen = true
+            this.#restoreScrollAnchor(anchor)
+        }
 
         // Let the CSS-scaled bitmap carry the drawer transition; repaint
-        // visible pages once after the width settles.
+        // visible pages once after the width settles, then recapture the
+        // anchor from the settled live DOM for the next resize sequence.
         if (this.#relayoutRenderTimer) clearTimeout(this.#relayoutRenderTimer)
         this.#relayoutRenderTimer = setTimeout(() => {
             this.#relayoutRenderTimer = 0
             if (this.#destroyed) return
+            const canSettle = this.#positioned && !this.#isProgrammaticScroll
+                && !this.#pinch?.previewing && !this.#wheelZoom
+            if (canSettle) {
+                // Restore-before-recapture: if the rect width moved since
+                // the anchor was last applied (sub-guard steps, a skipped
+                // cycle), apply the frozen anchor at the CURRENT width
+                // first — recapturing the px-preserved position would
+                // cement the accumulated shift.
+                const curW = this.#columnRectWidth()
+                const effAnchor = (this.#bottomPinned
+                    && !this.#bottomPinUserAction)
+                    ? { kind: 'bottom' } : this.#scrollAnchor
+                if (effAnchor && curW
+                    && Math.abs(curW - this.#anchorAppliedWidth) >= 1 / 64) {
+                    this.#anchorFrozen = true
+                    this.#restoreScrollAnchor(effAnchor)
+                }
+                if (this.#bottomPinned && !this.#bottomPinUserAction) {
+                    // Backstop for a height change whose container RO has
+                    // not fired yet; normally the RO already re-asserted.
+                    const max = this.#maxScrollNow()
+                    if (Math.abs(this.#container.scrollTop - max) > 0.5) {
+                        this.#container.scrollTop = max
+                        this.#lastAnchorRestoreTop = this.#container.scrollTop
+                    }
+                    this.#bottomPinMaxScroll = max
+                }
+            }
             this.#renderZoomedPages()
-            if (this.#positioned) this.#emitProgressFromScroll()
+            if (canSettle) {
+                this.#anchorFrozen = false
+                this.#captureScrollAnchor({ force: true })
+                this.#emitProgressFromScroll()
+            } else if (this.#positioned) {
+                this.#emitProgressFromScroll()
+            }
         }, 160)
     }
 
-    #captureAnchor() {
-        const scrollTop = this.#container.scrollTop
-        for (const entry of this.#pages) {
-            const top = this.#entryTop(entry)
-            const height = Math.max(1, entry.sectionEl.offsetHeight)
-            if (top + height >= scrollTop) {
-                return { index: entry.index, ratio: (scrollTop - top) / height }
+    // Capture the visual position at the stage top as a DOM-line anchor.
+    // Stable-layout callers only (scroll settle/frame, open, goTo landing,
+    // zoom commit, relayout settle): identity is page index + canonical
+    // text offset of the first visible text line (or a live page fraction
+    // for unscanned/unrendered pages); geometry is that line's fraction
+    // down its page plus its signed distance below the stage top. All
+    // measurements are live fractional rects taken atomically.
+    #captureScrollAnchor({ force = false } = {}) {
+        if (this.#destroyed || !this.#pages.length) return this.#scrollAnchor
+        if (this.#anchorApplyDepth > 0) return this.#scrollAnchor
+        if (!force && this.#anchorFrozen) return this.#scrollAnchor
+        // Pinch/wheel previews transform page boxes; rects are not layout.
+        if (this.#pinch?.previewing || this.#wheelZoom) {
+            return this.#scrollAnchor
+        }
+        const container = this.#container
+        const scrollTop = container.scrollTop
+        const maxScroll = Math.max(0,
+            container.scrollHeight - container.clientHeight)
+        let anchor = null
+        if (scrollTop <= 0.5) {
+            anchor = { kind: 'top' }
+        } else if (scrollTop >= maxScroll - 1) {
+            anchor = { kind: 'bottom' }
+        } else {
+            const contRect = container.getBoundingClientRect()
+            // Bounded discovery (capture runs on scroll frames): one hit
+            // test + 1-2 rects in the common case, never a per-page loop.
+            // 1) Page actually under the stage-top point.
+            const probeX = Math.max(contRect.left + 1,
+                Math.min(contRect.right - 1, contRect.left + contRect.width / 2))
+            let hitEntry = null
+            try {
+                const hitEl = document.elementFromPoint(probeX, contRect.top + 2)
+                if (hitEl) hitEntry = this.#pageEntryForNode(hitEl)
+            } catch { /* fall through to the window search */ }
+            if (hitEntry) anchor = this.#anchorAroundEntry(hitEntry, scrollTop, contRect)
+            // 2) Neighbors of the last emitted page (hit test missed:
+            //    gap/padding at the probe point, or stage top offscreen).
+            if (!anchor) {
+                const cur = Math.max(0, Math.min(this.#pages.length - 1,
+                    this.#currentBookIndex || 0))
+                anchor = this.#anchorInRange(
+                    Math.max(0, cur - 2),
+                    Math.min(this.#pages.length - 1, cur + 2),
+                    scrollTop, contRect)
+            }
+            // 3) Rare fallback: full scan (stale #currentBookIndex after a
+            //    jump whose hit test also missed). Not on the scroll path
+            //    in practice — elementFromPoint covers jumps.
+            if (!anchor) anchor = this.#anchorInRange(0, this.#pages.length - 1, scrollTop, contRect)
+            if (!anchor) anchor = { kind: 'absTop', absScrollTop: scrollTop }
+        }
+        // Bottom-intent pin bookkeeping. A pinned bottom whose range
+        // moved (header auto-hide changed clientHeight/maxScroll) must
+        // not be cemented as a page anchor by this capture: reclassify
+        // as bottom and let the container RO/settle re-assert max.
+        // A non-bottom capture at an UNCHANGED range means the reader
+        // moved away through an unobserved channel (scrollbar drag):
+        // unpin. Explicit wheel/touch/key input sets #bottomPinUserAction
+        // (or clears immediately on up-inputs; see #bindContainerEvents).
+        if (anchor?.kind === 'bottom') {
+            this.#bottomPinned = true
+            this.#bottomPinUserAction = false
+            this.#bottomPinMaxScroll = maxScroll
+        } else if (this.#bottomPinned) {
+            if (this.#bottomPinUserAction) {
+                this.#clearBottomPin()
+            } else if (this.#bottomPinMaxScroll != null
+                && Math.abs(maxScroll - this.#bottomPinMaxScroll) <= 1) {
+                this.#clearBottomPin()
+            } else {
+                anchor = { kind: 'bottom' }
+                this.#bottomPinMaxScroll = maxScroll
             }
         }
-        const last = this.#pages[this.#pages.length - 1]
-        return last ? { index: last.index, ratio: 1 } : null
+        if (anchor) {
+            anchor.scrollTopAtCapture = scrollTop
+            anchor.rectWidth = this.#columnRectWidth()
+            this.#anchorAppliedWidth = anchor.rectWidth
+            this.#scrollAnchor = anchor
+        }
+        return this.#scrollAnchor
     }
 
-    #restoreAnchor(anchor) {
-        const entry = this.#pages[anchor.index]
-        if (!entry) return
-        const top = this.#entryTop(entry)
-        const height = Math.max(1, entry.sectionEl.offsetHeight)
-        this.#container.scrollTop = Math.max(0, top + anchor.ratio * height)
+    // Classify the stage-top probe relative to one known page: inside it
+    // (text/page anchor), above it (absTop or gapBefore/gapAfter vs the
+    // previous page), or inconsistent with the hit test (null → fallback).
+    // Gap anchors preserve the nearer-edge pixel distance, unscaled.
+    #anchorAroundEntry(entry, scrollTop, contRect) {
+        const pageRect = entry.pageEl.getBoundingClientRect()
+        if (!pageRect.height) return null
+        const top = pageRect.top - contRect.top + scrollTop
+        const bottom = top + pageRect.height
+        if (scrollTop >= bottom) return null
+        if (scrollTop < top) {
+            const prev = this.#pages[entry.index - 1]
+            if (!prev) return { kind: 'absTop', absScrollTop: scrollTop }
+            const prevRect = prev.pageEl.getBoundingClientRect()
+            if (!prevRect.height) return null
+            const prevBottom = prevRect.top - contRect.top + scrollTop
+                + prevRect.height
+            if (scrollTop < prevBottom) {
+                // Probe is actually inside the previous page (hit test
+                // landed on the next page's edge element); delegate.
+                return this.#anchorForPageAtTop(prev, prevRect, contRect,
+                    scrollTop, prevRect.top - contRect.top + scrollTop)
+            }
+            const after = scrollTop - prevBottom
+            const before = top - scrollTop
+            return after <= before
+                ? { kind: 'gapAfter', pageIndex: prev.index, gapOffset: after }
+                : { kind: 'gapBefore', pageIndex: entry.index, gapOffset: before }
+        }
+        return this.#anchorForPageAtTop(entry, pageRect, contRect, scrollTop, top)
+    }
+
+    // Same classification over an index range (window search, then the
+    // full-scan fallback). Returns null when the probe is outside the
+    // range instead of guessing a boundary anchor.
+    #anchorInRange(start, end, scrollTop, contRect) {
+        let prev = null
+        let prevBottom = 0
+        for (let i = start; i <= end; i++) {
+            const entry = this.#pages[i]
+            if (!entry) continue
+            const pageRect = entry.pageEl.getBoundingClientRect()
+            if (!pageRect.height) continue
+            const top = pageRect.top - contRect.top + scrollTop
+            const bottom = top + pageRect.height
+            if (scrollTop < top) {
+                if (!prev) {
+                    return start === 0
+                        ? { kind: 'absTop', absScrollTop: scrollTop } : null
+                }
+                const after = scrollTop - prevBottom
+                const before = top - scrollTop
+                return after <= before
+                    ? { kind: 'gapAfter', pageIndex: prev.index, gapOffset: after }
+                    : { kind: 'gapBefore', pageIndex: entry.index, gapOffset: before }
+            }
+            if (scrollTop < bottom) {
+                return this.#anchorForPageAtTop(
+                    entry, pageRect, contRect, scrollTop, top)
+            }
+            prev = entry
+            prevBottom = bottom
+        }
+        if (prev && end === this.#pages.length - 1) {
+            return {
+                kind: 'afterLast', pageIndex: prev.index,
+                gapOffset: Math.max(0, scrollTop - prevBottom),
+            }
+        }
+        return null
+    }
+
+    // Anchor for a stage-top probe inside `entry`: DOM text line when the
+    // page is rendered with text, otherwise a live page fraction.
+    // Rotated pages: pageEl already carries the rotated (swapped) box
+    // and PDF.js bakes rotation into the viewport, so client rects of
+    // spans/page scale linearly with width and lineFrac/viewportDy
+    // remain valid; the bounding-rect top of a rotated span is a stable
+    // client point even though it is not the logical line top.
+    #anchorForPageAtTop(entry, pageRect, contRect, scrollTop, pageTop) {
+        const page = {
+            kind: 'page',
+            pageIndex: entry.index,
+            pageFrac: (scrollTop - pageTop) / pageRect.height,
+            viewportDy: 0,
+        }
+        // Never anchor on a partial text layer: while a render is in
+        // flight the spans are incomplete/stale-scale. Page fraction only.
+        if (!entry.rendered || entry.rendering || !entry.textLayerEl) return page
+        // Fast path: caret probe just below the stage top (same idiom as
+        // #emitProgressFromScroll). Valid only inside this page's text.
+        try {
+            const probeX = Math.max(pageRect.left,
+                Math.min(pageRect.right, contRect.left + contRect.width / 2))
+            const caret = document.caretRangeFromPoint?.(
+                probeX, contRect.top + 2)
+            if (caret && this.#pageEntryForNode(caret.startContainer) === entry) {
+                const off = domOffsetAt(
+                    entry.textLayerEl, caret.startContainer, caret.startOffset)
+                const rect = caret.getBoundingClientRect()
+                if (off != null && rect.height > 0 && rect.bottom > contRect.top) {
+                    // Geometry AND identity come from the raw caret: first
+                    // (only, collapsed) client rect for lineFrac/viewportDy,
+                    // raw canonical offset as-is. No segment walk here —
+                    // capture runs on scroll frames, and restore math never
+                    // reads canonOffset (a <br>/end landing is harmless;
+                    // any future refinement re-resolves via
+                    // segmentPositionForOffset at restore time).
+                    return {
+                        kind: 'text',
+                        pageIndex: entry.index,
+                        canonOffset: off,
+                        lineFrac: (rect.top - pageRect.top) / pageRect.height,
+                        viewportDy: rect.top - contRect.top,
+                    }
+                }
+            }
+        } catch { /* fall through to the segment walk */ }
+        // Deterministic path: first text segment intersecting the stage top.
+        try {
+            const { segments } = collectTextSegments(entry.textLayerEl)
+            for (const seg of segments) {
+                if (seg.kind !== 'text') continue
+                const range = document.createRange()
+                try {
+                    range.setStart(seg.node, 0)
+                    range.setEnd(seg.node, seg.length)
+                } catch { continue }
+                for (const rect of range.getClientRects()) {
+                    if (!rect.height && !rect.width) continue
+                    if (rect.bottom > contRect.top) {
+                        return {
+                            kind: 'text',
+                            pageIndex: entry.index,
+                            canonOffset: seg.start,
+                            lineFrac: (rect.top - pageRect.top) / pageRect.height,
+                            viewportDy: rect.top - contRect.top,
+                        }
+                    }
+                }
+            }
+        } catch { /* fall through to page fraction */ }
+        return page
+    }
+
+    // Restore a frozen anchor against live fractional rects in the new
+    // layout. Absolute target recomputation (no deltas, no cumulative
+    // tops): repeated calls at the same width are idempotent, and at a
+    // new width the anchored line lands at the same fraction down its
+    // page and the same signed distance below the stage top.
+    #restoreScrollAnchor(anchor) {
+        if (!anchor || this.#destroyed || !this.#pages.length) return
+        const container = this.#container
+        this.#anchorApplyDepth++
+        try {
+            const maxScroll = Math.max(0,
+                container.scrollHeight - container.clientHeight)
+            const setTop = value => {
+                if (!Number.isFinite(value)) return
+                container.scrollTop = Math.max(0, Math.min(value, maxScroll))
+            }
+            if (anchor.kind === 'top') {
+                setTop(0)
+            } else if (anchor.kind === 'bottom') {
+                setTop(maxScroll)
+                this.#bottomPinned = true
+                this.#bottomPinUserAction = false
+                this.#bottomPinMaxScroll = maxScroll
+                // Page-height corrections can still be settling in the
+                // frame that applies the new column width. Re-assert the
+                // bottom edge once, unless the reader scrolled away.
+                const target = container.scrollTop
+                requestAnimationFrame(() => {
+                    if (this.#destroyed) return
+                    if (this.#lastAnchorRestoreTop != null
+                        && Math.abs(container.scrollTop
+                            - this.#lastAnchorRestoreTop) < 2
+                        && Math.abs(container.scrollTop - target) < 2) {
+                        container.scrollTop = Math.max(0,
+                            container.scrollHeight - container.clientHeight)
+                        this.#lastAnchorRestoreTop = container.scrollTop
+                        this.#bottomPinMaxScroll = this.#maxScrollNow()
+                    }
+                })
+            } else if (anchor.kind === 'absTop') {
+                setTop(anchor.absScrollTop)
+            } else {
+                const entry = this.#pages[anchor.pageIndex]
+                if (!entry) return
+                const contRect = container.getBoundingClientRect()
+                const pageRect = entry.pageEl.getBoundingClientRect()
+                if (!pageRect.height) return
+                const contentTop = pageRect.top - contRect.top
+                    + container.scrollTop
+                const pageBottom = contentTop + pageRect.height
+                if (anchor.kind === 'text') {
+                    const frac = Number.isFinite(anchor.lineFrac)
+                        ? anchor.lineFrac : (anchor.pageFrac || 0)
+                    setTop(contentTop + frac * pageRect.height
+                        - (anchor.viewportDy || 0))
+                } else if (anchor.kind === 'page') {
+                    setTop(contentTop + (anchor.pageFrac || 0) * pageRect.height
+                        - (anchor.viewportDy || 0))
+                } else if (anchor.kind === 'gapAfter'
+                    || anchor.kind === 'afterLast') {
+                    setTop(pageBottom + (anchor.gapOffset || 0))
+                } else if (anchor.kind === 'gapBefore') {
+                    setTop(contentTop - (anchor.gapOffset || 0))
+                }
+            }
+            this.#lastAnchorRestoreTop = container.scrollTop
+            this.#anchorAppliedWidth = this.#columnRectWidth()
+                || this.#anchorAppliedWidth
+        } finally {
+            this.#anchorApplyDepth--
+        }
     }
 
     #makeLinkService() {
@@ -1354,6 +1906,19 @@ export class PdfPageStack {
         if (!entry) return
 
         this.#isProgrammaticScroll = true
+        // The programmatic scroll owns the position from here: invalidate
+        // the frozen anchor at entry (not merely skipped while in flight)
+        // so no relayout can restore the pre-jump position. Recapture
+        // only after landing (finally timeout below).
+        this.#scrollAnchor = null
+        this.#anchorFrozen = false
+        this.#lastAnchorRestoreTop = null
+        this.#anchorAppliedWidth = 0
+        this.#clearBottomPin()
+        if (this.#anchorCaptureRaf) {
+            cancelAnimationFrame(this.#anchorCaptureRaf)
+            this.#anchorCaptureRaf = 0
+        }
         try {
             await this.#ensureDims(entry)
             this.#applyEntrySize(entry)
@@ -1366,7 +1931,11 @@ export class PdfPageStack {
         } finally {
             setTimeout(() => {
                 this.#isProgrammaticScroll = false
-                if (!this.#destroyed) this.#emitProgressFromScroll()
+                if (!this.#destroyed) {
+                    this.#anchorFrozen = false
+                    this.#captureScrollAnchor({ force: true })
+                    this.#emitProgressFromScroll()
+                }
             }, smooth ? 380 : 100)
         }
     }
@@ -1512,9 +2081,53 @@ export class PdfPageStack {
         }
         container.addEventListener('click', this.#clickHandler, true)
 
-        // NOTE: no keydown forwarding here. Page events are in the main
-        // document, so ReaderController's document keydown listener (and
-        // its continuous-scroll handling) already receives them.
+        // Bottom-pin input clearing (observe-only, never preventDefault):
+        // explicit up-scrolls unpin immediately so the container RO and
+        // relayout bottom override cannot yank the reader back; down-
+        // scrolls only flag user action, and the next stable capture
+        // confirms bottom (re-pin, flag cleared) or unpins.
+        this.#bottomPinWheelHandler = e => {
+            if (this.#destroyed || e.ctrlKey || e.metaKey) return
+            if (e.deltaY < 0) this.#clearBottomPin()
+            else if (e.deltaY > 0) this.#bottomPinUserAction = true
+        }
+        container.addEventListener('wheel', this.#bottomPinWheelHandler,
+            { passive: true })
+        this.#bottomPinTouchStartHandler = e => {
+            this.#bottomPinTouchY = e.touches?.[0]?.clientY ?? null
+        }
+        this.#bottomPinTouchMoveHandler = e => {
+            if (this.#destroyed || (e.touches?.length || 0) !== 1) return
+            const y = e.touches?.[0]?.clientY
+            if (y == null || this.#bottomPinTouchY == null) return
+            const dy = y - this.#bottomPinTouchY
+            this.#bottomPinTouchY = y
+            // Finger down = content scrolls up; finger up = down.
+            if (dy > 2) this.#clearBottomPin()
+            else if (dy < -2) this.#bottomPinUserAction = true
+        }
+        container.addEventListener('touchstart',
+            this.#bottomPinTouchStartHandler, { passive: true })
+        container.addEventListener('touchmove',
+            this.#bottomPinTouchMoveHandler, { passive: true })
+        // Window-level: reader keyboard scrolling targets the document,
+        // not necessarily this container. Observe-only.
+        this.#bottomPinKeyHandler = e => {
+            if (this.#destroyed) return
+            const t = e.target
+            if (t?.closest?.('input, textarea, select, [contenteditable="true"]')) return
+            if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home') {
+                this.#clearBottomPin()
+            } else if (e.key === 'ArrowDown' || e.key === 'PageDown'
+                || e.key === 'End' || e.key === ' ') {
+                this.#bottomPinUserAction = true
+            }
+        }
+        window.addEventListener('keydown', this.#bottomPinKeyHandler)
+
+        // NOTE: no keydown forwarding to ReaderController here (its
+        // document listener already receives page events); the handler
+        // above only observes scroll-direction keys for the bottom pin.
     }
 
     #bindPinchZoom() {
@@ -1978,13 +2591,17 @@ export class PdfPageStack {
             return
         }
         const container = this.#container
+        // Zoom owns the position: clear any bottom pin up front. The
+        // post-commit capture may re-pin if the focal landing is
+        // genuinely at the bottom.
+        this.#clearBottomPin()
         // The scroll changes below must not trigger the reader's header
         // auto-hide (and its 48px stage shift) right after the gesture.
         this.#holdPinchUi()
 
         this.#zoom = target
         this.#applyColumnWidth()
-        const width = this.#column.clientWidth
+        const width = this.#column.getBoundingClientRect().width
         if (!width) return
         // The column's ResizeObserver will fire for this width change.
         // Claim the new metrics now so #relayout does not add a second,
@@ -2047,6 +2664,16 @@ export class PdfPageStack {
             this.#renderZoomedPages()
         }
         this.#updateZoomBadge()
+        // The focal scroll landed; rebase the frozen anchor here so the
+        // next width relayout restores this position, not the pre-zoom one.
+        // Ordering vs the ResizeObserver relayout this width change will
+        // fire: width was claimed above (#lastColumnWidth), so that
+        // relayout returns at the no-change guard before any restore;
+        // if it ever passes the guard (gap/DPR change), the anchor it
+        // restores is this post-zoom capture — idempotent, not a fight.
+        this.#anchorFrozen = false
+        this.#lastAnchorRestoreTop = null
+        this.#captureScrollAnchor({ force: true })
         this.#emitProgressFromScroll()
     }
 
@@ -2113,6 +2740,215 @@ export class PdfPageStack {
             })
         }
         return pending
+    }
+
+    // ---- AI book-agent API ----
+    // Stable, read-only context helpers for the browser-only AI agent.
+    // They use the same canonical text models/cache as search and selection,
+    // never render a page, and never touch the reader's search marks or UI.
+    // Page indexes are zero-based everywhere.
+    getPageCount() {
+        return this.#pages.length || this.#view?.book?.pageCount || 0
+    }
+
+    getCurrentPage() {
+        return this.#currentBookIndex
+    }
+
+    // Canonical text for one page. Fetches text content on demand (caching
+    // it in #textModels) but never forces a canvas/text-layer render. Returns
+    // '' for out-of-range pages, render failures and pages with no text layer
+    // (scanned PDFs).
+    async getPageText(pageIndex, options = {}) {
+        const { maxChars = AI_PAGE_TEXT_MAX_CHARS } = options || {}
+        const index = typeof pageIndex === 'string' && pageIndex.trim() !== ''
+            ? Number(pageIndex) : pageIndex
+        if (this.#destroyed || !Number.isInteger(index)
+            || index < 0 || index >= this.#pages.length) return ''
+        let model = null
+        try { model = await this.#getPageTextModel(index) } catch { model = null }
+        if (!model?.text || !model.text.trim()) return ''
+        const cap = aiMaxChars(maxChars, AI_PAGE_TEXT_MAX_CHARS)
+        return model.text.length > cap ? model.text.slice(0, cap) : model.text
+    }
+
+    // Current book + reading position, sized for one AI prompt. TOC page
+    // numbers are resolved from the PDF outline (cached) and are zero-based
+    // like currentPage. currentPageText is capped at 7k chars by default.
+    async getAiContext(options = {}) {
+        const { maxChars = AI_CONTEXT_TEXT_MAX_CHARS } = options || {}
+        const book = this.#view?.book
+        const metadata = book?.metadata || {}
+        const pageCount = this.getPageCount()
+        const currentPage = pageCount
+            ? Math.max(0, Math.min(pageCount - 1, this.#currentBookIndex || 0))
+            : 0
+        const [toc, currentPageText] = await Promise.all([
+            this.#destroyed ? Promise.resolve([]) : this.#getAiToc(),
+            pageCount > 0 && !this.#destroyed
+                ? this.getPageText(currentPage, { maxChars })
+                : Promise.resolve(''),
+        ])
+        return {
+            title: aiPlainText(metadata.title).trim(),
+            author: aiPlainText(metadata.author).trim(),
+            pageCount,
+            currentPage,
+            pageUnit: 'page',
+            toc,
+            currentPageText,
+        }
+    }
+
+    // Flatten the PDF outline depth-first into the AI context shape. Labels
+    // are whitespace-collapsed and capped; entries without a resolvable
+    // destination omit `page`.
+    #aiTocEntries() {
+        const toc = this.#view?.book?.toc
+        if (!Array.isArray(toc) || !toc.length) return []
+        const entries = []
+        const stack = []
+        for (let i = toc.length - 1; i >= 0; i--) stack.push(toc[i])
+        while (stack.length && entries.length < AI_TOC_MAX_ITEMS) {
+            const item = stack.pop()
+            if (!item) continue
+            const label = aiCleanLabel(item.label)
+            if (label) entries.push({ label, href: item.href })
+            if (Array.isArray(item.subitems)) {
+                for (let i = item.subitems.length - 1; i >= 0; i--) {
+                    stack.push(item.subitems[i])
+                }
+            }
+        }
+        return entries
+    }
+
+    // Resolve an outline href (a JSON destination string for PDFs) to a
+    // zero-based page index. Cached per book; unresolved destinations cache
+    // null so a missing outline link is never retried on every AI turn.
+    async #aiTocPage(href) {
+        if (href == null || href === '') return null
+        if (this.#aiTocPages.has(href)) return this.#aiTocPages.get(href)
+        let page = null
+        try {
+            const resolved = await this.#view?.book?.resolveDestination?.(href)
+            const index = resolved?.index
+            const count = this.getPageCount()
+            if (Number.isInteger(index) && index >= 0 && (!count || index < count)) {
+                page = index
+            }
+        } catch { /* named destination that does not resolve */ }
+        if (this.#destroyed) return null
+        this.#aiTocPages.set(href, page)
+        return page
+    }
+
+    async #getAiToc() {
+        const entries = this.#aiTocEntries()
+        if (!entries.length) return []
+        const toc = new Array(entries.length)
+        let cursor = 0
+        const worker = async () => {
+            while (cursor < entries.length && !this.#destroyed) {
+                const i = cursor++
+                const entry = entries[i]
+                const page = await this.#aiTocPage(entry.href)
+                toc[i] = page == null
+                    ? { label: entry.label }
+                    : { label: entry.label, page }
+            }
+        }
+        await Promise.all(Array.from(
+            { length: Math.min(AI_TOC_CONCURRENCY, entries.length) },
+            () => worker(),
+        ))
+        return toc.filter(Boolean)
+    }
+
+    // Search the whole book's canonical text without using the reader's
+    // search UI state. Case-insensitive phrase matching over
+    // whitespace-collapsed text (so a phrase can span PDF line breaks).
+    // Text models are cached; pages are scanned with bounded concurrency and
+    // a macrotask yield between pages so scrolling stays responsive. A new
+    // call (or an aborted AbortSignal) cancels the previous scan.
+    async searchText(query, options = {}) {
+        const { limit = AI_SEARCH_LIMIT, signal = null } = options || {}
+        const q = String(query || '').replace(/\s+/g, ' ').trim()
+        const total = this.#pages.length
+        if (!q || !total || this.#destroyed || signal?.aborted) return []
+        const token = ++this.#aiSearchToken
+        const requestedLimit = limit == null ? AI_SEARCH_LIMIT : Number(limit)
+        const maxHits = Number.isFinite(requestedLimit)
+            ? Math.max(0, Math.floor(requestedLimit))
+            : AI_SEARCH_LIMIT
+        if (!maxHits) return []
+        const qLower = stableLower(q)
+        const results = []
+        let cursor = 0
+        const cancelled = () => this.#destroyed
+            || token !== this.#aiSearchToken || !!signal?.aborted
+
+        const collect = (pageIndex, model) => {
+            const normalized = buildNormalizedText(model)
+            const { text, starts, ends } = normalized
+            if (!text) return
+            const hay = buildNormalizedLower(normalized)
+            let idx = hay.indexOf(qLower)
+            let pageHits = 0
+            while (idx >= 0) {
+                // More than `maxHits` matches on one page cannot all be
+                // returned; later pages cannot outrank them either.
+                if (pageHits >= maxHits) return
+                const canonStart = starts[idx]
+                const canonEnd = ends[idx + qLower.length - 1]
+                if (canonStart != null && canonEnd != null) {
+                    results.push({
+                        page: pageIndex,
+                        pageNumber: pageIndex + 1,
+                        text: text.slice(idx, idx + qLower.length),
+                        excerpt: aiExcerpt(text, idx, qLower.length),
+                        start: canonStart,
+                        end: canonEnd,
+                    })
+                    pageHits++
+                }
+                idx = hay.indexOf(qLower, idx + 1)
+            }
+        }
+
+        const worker = async () => {
+            while (!cancelled() && cursor < total) {
+                const pageIndex = cursor++
+                let model = this.#textModels.get(pageIndex)
+                if (!model) {
+                    try { model = await this.#getPageTextModel(pageIndex) } catch { model = null }
+                }
+                if (cancelled()) return
+                if (model?.text) collect(pageIndex, model)
+                // Stop assigning new pages once enough hits exist. Pages
+                // already in flight still finish and are sorted below, so
+                // the earliest pages always win over later ones.
+                if (results.length >= maxHits) cursor = total
+                if (cancelled()) return
+                // Yield to input/paint between pages even when PDF.js has
+                // already cached the text and would otherwise answer in a
+                // microtask-only loop.
+                await new Promise(resolve => setTimeout(resolve, 0))
+            }
+        }
+
+        await Promise.all(Array.from(
+            { length: Math.min(AI_SEARCH_CONCURRENCY, total) },
+            () => worker(),
+        ))
+        results.sort((a, b) => (a.page - b.page) || (a.start - b.start))
+        return results.slice(0, maxHits)
+    }
+
+    // Cancel an in-flight searchText() scan (the returned promise resolves
+    // with the hits collected so far). Optional: pass an AbortSignal instead.
+    cancelTextSearch() {
+        this.#aiSearchToken++
     }
 
     // Match a stored segment against canonical text. Exact offsets win;
@@ -2288,6 +3124,17 @@ export class PdfPageStack {
         const entry = this.#pages[Math.max(0, Math.min(this.#pages.length - 1, pageIndex))]
         if (!entry) return
         this.#isProgrammaticScroll = true
+        // Programmatic scroll owns the position (see goTo): invalidate
+        // the frozen anchor at entry; recapture only after landing.
+        this.#scrollAnchor = null
+        this.#anchorFrozen = false
+        this.#lastAnchorRestoreTop = null
+        this.#anchorAppliedWidth = 0
+        this.#clearBottomPin()
+        if (this.#anchorCaptureRaf) {
+            cancelAnimationFrame(this.#anchorCaptureRaf)
+            this.#anchorCaptureRaf = 0
+        }
         try {
             await this.#ensureDims(entry)
             this.#applyEntrySize(entry)
@@ -2332,7 +3179,11 @@ export class PdfPageStack {
         } finally {
             setTimeout(() => {
                 this.#isProgrammaticScroll = false
-                if (!this.#destroyed) this.#emitProgressFromScroll()
+                if (!this.#destroyed) {
+                    this.#anchorFrozen = false
+                    this.#captureScrollAnchor({ force: true })
+                    this.#emitProgressFromScroll()
+                }
             }, 120)
         }
     }
@@ -2694,6 +3545,37 @@ export class PdfPageStack {
             clearTimeout(this.#relayoutRenderTimer)
             this.#relayoutRenderTimer = 0
         }
+        if (this.#anchorCaptureRaf) {
+            cancelAnimationFrame(this.#anchorCaptureRaf)
+            this.#anchorCaptureRaf = 0
+        }
+        this.#scrollAnchor = null
+        this.#anchorFrozen = false
+        this.#lastAnchorRestoreTop = null
+        this.#anchorAppliedWidth = 0
+        this.#clearBottomPin()
+        this.#containerResizeObs?.disconnect()
+        this.#containerResizeObs = null
+        if (this.#bottomPinWheelHandler) {
+            this.#container.removeEventListener('wheel',
+                this.#bottomPinWheelHandler)
+            this.#bottomPinWheelHandler = null
+        }
+        if (this.#bottomPinTouchStartHandler) {
+            this.#container.removeEventListener('touchstart',
+                this.#bottomPinTouchStartHandler)
+            this.#bottomPinTouchStartHandler = null
+        }
+        if (this.#bottomPinTouchMoveHandler) {
+            this.#container.removeEventListener('touchmove',
+                this.#bottomPinTouchMoveHandler)
+            this.#bottomPinTouchMoveHandler = null
+        }
+        if (this.#bottomPinKeyHandler) {
+            window.removeEventListener('keydown', this.#bottomPinKeyHandler)
+            this.#bottomPinKeyHandler = null
+        }
+        this.#bottomPinTouchY = null
         this.#cancelWheelZoom()
         this.#observer?.disconnect()
         this.#observer = null
@@ -2732,6 +3614,13 @@ export class PdfPageStack {
         this.#pdfAnnotations.clear()
         this.#searchMatchesByPage.clear()
         this.#searchToken++
+        this.#aiSearchToken++
+        this.#aiTocPages.clear()
+        this.#scrollAnchor = null
+        this.#anchorFrozen = false
+        this.#lastAnchorRestoreTop = null
+        this.#anchorAppliedWidth = 0
+        this.#clearBottomPin()
         if (this.#flashTimer) { clearTimeout(this.#flashTimer); this.#flashTimer = null }
         this.#currentPdfLocation = null
         this.#pages = []

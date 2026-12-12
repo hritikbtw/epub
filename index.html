@@ -11,7 +11,9 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400..600;1,400..600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Literata:ital,opsz,wght@0,7..72,400..600;1,7..72,400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400..600&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="./styles.css?v=pdfdom6">
+    <link rel="stylesheet" href="./styles.css?v=pdfdom46">
+    <!-- Local MathML styles for Temml. The font is vendored beside it. -->
+    <link rel="stylesheet" href="./vendor/temml/Temml-Local.css?v=ai30">
     <!-- Vendored PDF.js layer styles for the main-DOM PdfPageStack.
          Scoped to .textLayer/.annotationLayer, so EPUBs are unaffected. -->
     <link rel="stylesheet" href="./vendor/foliate-js/vendor/pdfjs/text_layer_builder.css">
@@ -19,7 +21,7 @@
 </head>
 <body>
 <!-- Icons: Lucide v1.89.0 (lucide.dev), ISC license -->
-<svg id="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden"><symbol id="i-note" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4" /> <path d="M2 6h4" /> <path d="M2 10h4" /> <path d="M2 14h4" /> <path d="M2 18h4" /> <path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z" /></symbol><symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /> <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol><symbol id="i-find" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-4.34-4.34" /> <circle cx="11" cy="11" r="8" /></symbol><symbol id="i-speak" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z" /> <path d="M16 9a5 5 0 0 1 0 6" /> <path d="M19.364 18.364a9 9 0 0 0 0-12.728" /></symbol><symbol id="i-read" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" /></symbol><symbol id="i-dict" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v16" /> <path d="M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z" /></symbol><symbol id="i-wiki" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /> <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /> <path d="M2 12h20" /></symbol><symbol id="i-translate" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 6 6" /> <path d="m4 14 6-6 2-3" /> <path d="M2 5h12" /> <path d="M7 2h1" /> <path d="m22 22-5-10-5 10" /> <path d="M14 18h6" /></symbol><symbol id="i-more" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1" /> <circle cx="19" cy="12" r="1" /> <circle cx="5" cy="12" r="1" /></symbol></svg>
+<svg id="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden"><symbol id="i-note" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4" /> <path d="M2 6h4" /> <path d="M2 10h4" /> <path d="M2 14h4" /> <path d="M2 18h4" /> <path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z" /></symbol><symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /> <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol><symbol id="i-find" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-4.34-4.34" /> <circle cx="11" cy="11" r="8" /></symbol><symbol id="i-speak" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z" /> <path d="M16 9a5 5 0 0 1 0 6" /> <path d="M19.364 18.364a9 9 0 0 0 0-12.728" /></symbol><symbol id="i-read" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" /></symbol><symbol id="i-dict" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v16" /> <path d="M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z" /></symbol><symbol id="i-wiki" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" /> <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /> <path d="M2 12h20" /></symbol><symbol id="i-translate" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 6 6" /> <path d="m4 14 6-6 2-3" /> <path d="M2 5h12" /> <path d="M7 2h1" /> <path d="m22 22-5-10-5 10" /> <path d="M14 18h6" /></symbol><symbol id="i-more" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1" /> <circle cx="19" cy="12" r="1" /> <circle cx="5" cy="12" r="1" /></symbol><symbol id="i-chat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/></symbol></svg>
     <input type="file" id="file-input" multiple accept=".epub,.mobi,.azw,.azw3,.kf8,.fb2,.fbz,.cbz,.pdf" hidden>
 
     <!-- ================= LIBRARY VIEW ================= -->
@@ -152,7 +154,10 @@
                         <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
                     </svg>
                 </button>
-                <button type="button" id="appearance-btn" class="icon-btn" title="Typography & Theme (A)" aria-label="Typography and Theme">
+                <button type="button" id="ai-open-btn" class="icon-btn" title="Show Ask this book sidebar" aria-label="Show Ask this book sidebar" aria-expanded="false" aria-controls="ai-dock" hidden>
+                    <svg width="17" height="17"><use href="#i-chat"></use></svg>
+                </button>
+                <button type="button" id="appearance-btn" class="icon-btn" title="Typography & Theme (A)" aria-label="Typography and Theme" aria-expanded="false" aria-controls="appearance-popover">
                     <span class="aa-glyph">Aa</span>
                 </button>
                 <button type="button" id="book-info-btn" class="icon-btn" title="Book information" aria-label="Book information">
@@ -261,6 +266,58 @@
             </main>
         </div>
 
+        <aside id="ai-dock" class="ai-dock is-overlay" hidden aria-label="Ask this book dock">
+            <div id="ai-dock-resize" class="ai-dock-resize" role="separator" aria-orientation="vertical" aria-label="Resize AI sidebar" aria-valuemin="320" aria-valuemax="760" tabindex="0" title="Drag to resize · double-click to reset"></div>
+            <div class="ai-dock-head">
+                <div id="ai-dock-tabs" class="ai-dock-tabs" role="tablist" aria-label="Docked AI chats"></div>
+                <div class="ai-head-actions">
+                    <button type="button" id="ai-dock-menu-btn" class="icon-btn icon-btn-sm" title="AI menu" aria-label="AI menu" aria-haspopup="menu" aria-expanded="false">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>
+                    </button>
+                    <button type="button" id="ai-dock-hide-btn" class="icon-btn icon-btn-sm" title="Hide AI dock (chats stay docked)" aria-label="Hide AI dock">&times;</button>
+                </div>
+            </div>
+            <div id="ai-dock-host" class="ai-dock-host"></div>
+        </aside>
+
+        <div id="ai-popups" class="ai-popups"></div>
+        <div id="ai-header-menu" class="ai-header-menu" hidden role="menu" aria-label="AI actions"></div>
+
+        <div id="ai-session-picker" class="ai-session-picker" hidden role="dialog" aria-label="AI sessions">
+            <div class="ai-picker-head">
+                <span class="ai-picker-title-text">AI sessions</span>
+                <div class="ai-head-actions">
+                    <button type="button" id="ai-picker-new-btn" class="btn btn-secondary btn-sm">New session</button>
+                    <button type="button" id="ai-picker-close-btn" class="icon-btn icon-btn-sm" title="Close" aria-label="Close sessions">&times;</button>
+                </div>
+            </div>
+            <div id="ai-picker-body" class="ai-picker-body"></div>
+        </div>
+
+        <div id="ai-settings-modal" class="ai-settings-modal" hidden role="dialog" aria-modal="true" aria-label="AI endpoint settings">
+            <div class="ai-settings-card">
+                <p class="ai-settings-title">Connect an endpoint</p>
+                <p class="ai-settings-copy">Use any OpenAI-compatible chat-completions endpoint. The URL and token stay in this browser.</p>
+                <label class="ai-field">
+                    <span>Endpoint URL</span>
+                    <input id="ai-endpoint" type="url" class="ai-field-input" placeholder="https://example.com/v1/chat/completions" autocomplete="off" spellcheck="false">
+                </label>
+                <label class="ai-field">
+                    <span>API token</span>
+                    <input id="ai-token" type="password" class="ai-field-input" placeholder="Bearer token" autocomplete="off">
+                </label>
+                <label class="ai-field">
+                    <span>Model</span>
+                    <input id="ai-model" type="text" class="ai-field-input" placeholder="model-id" autocomplete="off" spellcheck="false">
+                </label>
+                <p id="ai-settings-error" class="ai-settings-error" hidden></p>
+                <div class="ai-settings-actions">
+                    <button type="button" id="ai-settings-cancel" class="btn btn-secondary btn-sm">Cancel</button>
+                    <button type="button" id="ai-settings-save" class="btn btn-primary btn-sm">Save endpoint</button>
+                </div>
+            </div>
+        </div>
+
         <!-- Typography & Appearance Popover -->
         <div id="appearance-popover" class="popover appearance-popover" hidden role="dialog" aria-label="Reading appearance">
             <div class="pop-section">
@@ -275,6 +332,21 @@
                     <button type="button" class="seg-btn" data-layout-mode="single">Single</button>
                     <button type="button" class="seg-btn" data-layout-mode="scrolled">Scroll</button>
                 </div>
+            </div>
+
+            <div class="pop-section">
+                <div class="pop-label">Panels</div>
+                <div class="panel-group-label">Contents</div>
+                <label class="toggle-row">
+                    <span>Overlay contents</span>
+                    <input type="checkbox" id="toggle-overlay-contents">
+                </label>
+                <div class="panel-group-label">Ask this book</div>
+                <label class="toggle-row">
+                    <span>Overlay Ask this book dock</span>
+                    <input type="checkbox" id="toggle-overlay-ai" checked>
+                </label>
+                <p class="panel-hint">Ask AI popups always float. Attach a popup to the AI dock to keep it as a tab here.</p>
             </div>
 
             <div class="pop-section pdf-hide">
@@ -346,6 +418,9 @@
             </button>
             <button type="button" class="sel-icon" data-sel-action="wikipedia" title="Look up in Wikipedia" aria-label="Look up in Wikipedia">
                 <svg width="16" height="16"><use href="#i-wiki"></use></svg>
+            </button>
+            <button type="button" id="sel-ai-btn" class="sel-icon" data-sel-action="ask-ai" title="Ask AI about this selection" aria-label="Ask AI about this selection" hidden>
+                <svg width="16" height="16"><use href="#i-chat"></use></svg>
             </button>
             <button type="button" id="sel-more-btn" class="sel-icon" title="More actions" aria-label="More actions" aria-haspopup="true" aria-expanded="false">
                 <svg width="16" height="16"><use href="#i-more"></use></svg>
@@ -476,6 +551,10 @@
     <!-- Toasts -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-    <script type="module" src="./src/app.js?v=pdfdom6"></script>
+    <!-- Local Markdown and TeX engines for AI answers. Pele is imported
+         lazily by src/ai/diagrams.js only when a Mermaid fence appears. -->
+    <script src="./vendor/markdown-it/markdown-it.min.js?v=ai30"></script>
+    <script src="./vendor/temml/temml.min.js?v=ai30"></script>
+    <script type="module" src="./src/app.js?v=pdfdom46"></script>
 </body>
 </html>

@@ -158,6 +158,8 @@ export const DEFAULT_SETTINGS = {
     lineHeight: 1.65,
     pageWidth: 'medium',
     pdfPageWidth: 'medium',
+    overlayContents: false,
+    overlayAI: true,
     justify: true,
     hyphenate: true,
     overrideStyles: true,

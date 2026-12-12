@@ -1,3 +1,19 @@
 .DS_Store
 Thumbs.db
 *.log
+
+# Dependencies
+node_modules/
+
+# Local secrets - never commit API keys or endpoint tokens.
+.env
+.env.*
+!.env.example
+config.local.js
+ai-secrets*
+secrets.json
+secrets.local.json
+*.key
+*.pem
+*.p12
+AGENTS.md

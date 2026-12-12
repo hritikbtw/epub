@@ -1,18 +1,20 @@
-import '../vendor/foliate-js/view.js?v=pdfdom1'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdfdom1'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=pdfdom1'
-import { ContinuousScroller } from './continuous-scroll.js?v=pdfdom1'
-import { PdfPageStack, isPdfLocator, pdfLocatorPage } from './pdf-stack.js?v=pdfdom6'
+import '../vendor/foliate-js/view.js?v=pdfdom46'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdfdom46'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=pdfdom46'
+import { ContinuousScroller } from './continuous-scroll.js?v=pdfdom46'
+import { PdfPageStack, isPdfLocator, pdfLocatorPage } from './pdf-stack.js?v=pdfdom46'
+import { AIPanel } from './ai/panel.js?v=ai30'
+import { EpubAiContext } from './ai/epub-context.js?v=ai30'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=pdfdom1'
+} from './themes.js?v=pdfdom46'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=pdfdom1'
+} from './db.js?v=pdfdom46'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=pdfdom6'
+} from './utils.js?v=pdfdom46'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
@@ -38,6 +40,8 @@ const isBareChapterNumber = label => {
 export class ReaderController {
     view = null
     surface = null
+    aiPanel = null
+    #epubAiContext = null
     // Alias: the active surface is a ContinuousScroller for EPUBs and a
     // PdfPageStack for PDFs; older callers used the name `scroller`.
     get scroller() { return this.surface }
@@ -96,6 +100,12 @@ export class ReaderController {
 
         this.#initStaticUI()
         this.#initFootnotes()
+        this.aiPanel = new AIPanel({
+            getSurface: () => this.surface,
+            getBook: () => this.bookRecord,
+            onToast: msg => this.#callbacks.onToast(msg),
+            getOverlayAI: () => !!this.settings.overlayAI,
+        })
     }
 
     get isContinuousMode() {
@@ -373,6 +383,13 @@ export class ReaderController {
             })
         })
 
+        document.getElementById('toggle-overlay-contents')?.addEventListener('change', e => {
+            this.updateSettings({ overlayContents: e.target.checked })
+        })
+        document.getElementById('toggle-overlay-ai')?.addEventListener('change', e => {
+            this.updateSettings({ overlayAI: e.target.checked })
+        })
+
         const sizeSlider = document.getElementById('font-size-slider')
         document.getElementById('font-size-dec')?.addEventListener('click', () => {
             this.updateSettings({ fontSize: Math.max(13, this.settings.fontSize - 1) })
@@ -420,6 +437,12 @@ export class ReaderController {
         })
         const pageWidthLabel = document.getElementById('page-width-label')
         if (pageWidthLabel) pageWidthLabel.textContent = isPdf ? 'PDF page width' : 'Column width'
+
+        const overlayContents = document.getElementById('toggle-overlay-contents')
+        if (overlayContents) overlayContents.checked = !!s.overlayContents
+        const overlayAI = document.getElementById('toggle-overlay-ai')
+        if (overlayAI) overlayAI.checked = !!s.overlayAI
+        this.#applyPanelModes()
         const sizeVal = document.getElementById('font-size-value')
         const sizeSlider = document.getElementById('font-size-slider')
         if (sizeVal) sizeVal.textContent = `${s.fontSize}px`
@@ -436,6 +459,17 @@ export class ReaderController {
         if (jEl) jEl.checked = !!s.justify
         if (hEl) hEl.checked = !!s.hyphenate
         if (oEl) oEl.checked = !!s.overrideStyles
+    }
+
+    #applyPanelModes() {
+        const readerView = document.getElementById('reader-view')
+        if (!readerView) return
+        readerView.classList.toggle('drawer-overlay', !!this.settings.overlayContents)
+        readerView.classList.toggle('ai-docked', !this.settings.overlayAI)
+        // overlayAI controls only the dock: overlaying the page versus
+        // sitting beside it (pushing the reader body). Floating Ask AI
+        // popups are unaffected.
+        this.aiPanel?.setDockOverlay(!!this.settings.overlayAI)
     }
 
     async updateSettings(patch) {
@@ -698,6 +732,7 @@ export class ReaderController {
                 else if (action === 'dictionary') this.#lookupDictionary(text, anchor)
                 else if (action === 'wikipedia') this.#lookupWikipedia(text, anchor)
                 else if (action === 'translate') this.#lookupTranslate(text, anchor)
+                else if (action === 'ask-ai') this.aiPanel?.openSelection(text)
             })
         })
 
@@ -1371,6 +1406,8 @@ export class ReaderController {
             // EPUBs keep their existing paginated/scroll preference.
             const isPdf = !!view.book?.isPDF
             document.getElementById('reader-view')?.classList.toggle('pdf-mode', isPdf)
+            const selAiBtn = document.getElementById('sel-ai-btn')
+            if (selAiBtn) selAiBtn.hidden = false
             this.#syncAppearanceUI()
             if (isPdf) {
                 await this.#migratePdfLegacyAnnotations()
@@ -1386,6 +1423,27 @@ export class ReaderController {
                     showTextStart: true,
                 })
             }
+
+            this.#epubAiContext?.destroy()
+            this.#epubAiContext = null
+            if (!isPdf) {
+                this.#epubAiContext = new EpubAiContext({
+                    book: view.book,
+                    getCurrentSection: () => {
+                        if (this.surface && Number.isFinite(this.surface.currentBookIndex)) {
+                            return this.surface.currentBookIndex
+                        }
+                        const contents = this.view?.renderer?.getContents?.() || []
+                        const current = contents.find(item => Number.isInteger(item?.index))
+                        return current?.index ?? 0
+                    },
+                    goTo: async index => {
+                        if (this.surface?.goTo) await this.surface.goTo(index)
+                        else await this.view?.goTo(index)
+                    },
+                })
+            }
+            this.aiPanel?.sync(bookRecord, isPdf ? this.surface : this.#epubAiContext)
 
             this.#restoringLocation = false
             await this.#persistProgress().catch(() => {})
@@ -1404,6 +1462,9 @@ export class ReaderController {
     }
 
     close() {
+        this.aiPanel?.sync(null, null)
+        this.#epubAiContext?.destroy()
+        this.#epubAiContext = null
         this.#persistProgress().catch(() => {})
         this.#restoringLocation = false
         document.removeEventListener('keydown', this.#boundKeydown)
@@ -2659,11 +2720,13 @@ export class ReaderController {
         } else {
             pop.hidden = true
         }
+        document.getElementById('appearance-btn')?.setAttribute('aria-expanded', String(opening))
     }
 
     #closeAppearancePopover() {
         const pop = document.getElementById('appearance-popover')
         if (pop) pop.hidden = true
+        document.getElementById('appearance-btn')?.setAttribute('aria-expanded', 'false')
     }
 
     #setFocusMode(enabled) {
