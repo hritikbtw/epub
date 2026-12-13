@@ -8,7 +8,7 @@
 // Each session's transcript is a normal BookAgent history scoped by a
 // synthetic book id (`ai-session-<id>`), so agent.js stays untouched.
 
-import { storageKeyFor, sanitizeHistory, extractTextContent } from './agent.js?v=ai30'
+import { storageKeyFor, sanitizeHistory, extractTextContent } from './agent.js'
 
 export const SESSIONS_STORAGE_KEY = 'folio-ai:sessions:v1'
 export const DEFAULT_SESSION_TITLE = 'New chat'

@@ -15,14 +15,14 @@
 // Appearance toggle. Endpoint/token/model config is shared by every
 // popup and dock tab through one settings dialog.
 
-import { BookAgent } from './agent.js?v=ai30'
-import { renderMarkdown } from './markdown.js?v=ai30'
-import { enhanceDiagrams, destroyDiagrams } from './diagrams.js?v=ai30'
-import { StreamingMarkdown } from './stream-markdown.js?v=ai30'
+import { BookAgent } from './agent.js'
+import { ensureMarkdown, renderMarkdown } from './markdown.js'
+import { enhanceDiagrams, destroyDiagrams } from './diagrams.js'
+import { StreamingMarkdown } from './stream-markdown.js'
 import {
     SessionStore, syntheticBookId, sessionDisplayTitle, deriveSessionTitle,
     DEFAULT_SESSION_TITLE,
-} from './sessions.js?v=ai30'
+} from './sessions.js'
 
 const SUGGESTIONS = [
     ['Summarize the page I am reading.', 'Summarize this page'],
@@ -770,6 +770,7 @@ class AIChatView {
             this.#manager.openSettings(this)
             return
         }
+        await this.#manager.ensureMarkdown()
         this.#manager.noteQuestion(this.id, question)
         this.#clearDraftTimer()
         this.input.value = ''
@@ -1029,6 +1030,8 @@ export class AIPanel {
     #config
     #book = null
     #surface = null
+    #markdownPromise = null
+    #modelsCache = new Map()
 
     #aiSurface() {
         return this.#surface || this.#getSurface()
@@ -1187,7 +1190,28 @@ export class AIPanel {
         }
         this.#updateDockVisibility()
         this.#updateOpenBtn()
+        if (this.#views.size || this.#store.forBook(bookKeyOf(book)).length) {
+            void this.ensureMarkdown()
+        }
         if (this.picker && !this.picker.hidden) this.#renderPicker()
+    }
+
+    ensureMarkdown() {
+        if (!this.#markdownPromise) {
+            this.#markdownPromise = ensureMarkdown().then(ready => {
+                if (ready) {
+                    for (const view of this.#views.values()) {
+                        const session = this.getSession(view.id)
+                        const visible = view.isPopupVisible
+                            || (session?.mode === 'dock' && !this.dock?.hidden
+                                && session.id === this.#store.activeDockId)
+                        if (visible && !view.busy) view.renderHistory()
+                    }
+                }
+                return ready
+            })
+        }
+        return this.#markdownPromise
     }
 
     toggleDock() {
@@ -1216,6 +1240,7 @@ export class AIPanel {
 
     open() {
         const meta = this.#currentMeta()
+        void this.ensureMarkdown()
         if (!meta) {
             this.#onToast?.('Open a book to ask questions about it.')
             return
@@ -1259,6 +1284,7 @@ export class AIPanel {
             this.#onToast?.('Open a book to ask questions about it.')
             return
         }
+        void this.ensureMarkdown()
         this.#store.migrateLegacy(this.#book)
         // Reuse an empty session for this book (a visible popup first) so
         // repeated selections never pile up blank "New chat" entries. A
@@ -1370,8 +1396,30 @@ export class AIPanel {
             return
         }
         const token = view.choiceToken
-        view.showChoiceMenu({ title: 'Model', empty: 'Loading models…' })
         const endpoint = this.#config.endpoint
+        const cacheKey = `${endpoint}\n${this.#config.token}`
+        const cached = this.#modelsCache.get(cacheKey)
+        const renderModels = models => {
+            const items = models
+                .filter(model => model && typeof model.id === 'string')
+                .filter(model => !model.type || model.type === 'chat')
+                .map(model => ({
+                    label: model.name || model.id,
+                    value: model.id,
+                    selected: model.id === this.#config.model,
+                }))
+            if (!items.length) throw new Error('No models returned')
+            view.showChoiceMenu({
+                title: 'Model',
+                items,
+                selected: items.findIndex(item => item.selected),
+                onPick: item => this.#setModel(view, item.value),
+            })
+        }
+        if (cached && Date.now() - cached.at < 5 * 60 * 1000) {
+            try { renderModels(cached.models); return } catch { /* refetch */ }
+        }
+        view.showChoiceMenu({ title: 'Model', empty: 'Loading models…' })
         const modelsUrl = /\/chat\/completions\/?$/i.test(endpoint)
             ? endpoint.replace(/\/chat\/completions\/?$/i, '/models')
             : `${endpoint.replace(/\/$/, '')}/models`
@@ -1388,21 +1436,8 @@ export class AIPanel {
             if (view.choiceToken !== token || !view.root.isConnected) return
             const models = Array.isArray(payload?.data) ? payload.data : []
             if (!models.length) throw new Error('No models returned')
-            const items = models
-                .filter(model => model && typeof model.id === 'string')
-                .filter(model => !model.type || model.type === 'chat')
-                .map(model => ({
-                    label: model.name || model.id,
-                    value: model.id,
-                    selected: model.id === this.#config.model,
-                }))
-            if (!items.length) throw new Error('No models returned')
-            view.showChoiceMenu({
-                title: 'Model',
-                items,
-                selected: items.findIndex(item => item.selected),
-                onPick: item => this.#setModel(view, item.value),
-            })
+            this.#modelsCache.set(cacheKey, { at: Date.now(), models })
+            renderModels(models)
         } catch (error) {
             if (view.choiceToken !== token || !view.root.isConnected) return
             view.dismissChoiceMenu()
@@ -2228,6 +2263,7 @@ export class AIPanel {
             return
         }
         this.#config = { endpoint, token, model }
+        this.#modelsCache.clear()
         try {
             localStorage.setItem(ENDPOINT_STORAGE_KEY, JSON.stringify(this.#config))
         } catch { /* storage may be unavailable; config stays in memory */ }
@@ -2318,6 +2354,7 @@ export class AIPanel {
     #ensureView(session) {
         let view = this.#views.get(session.id)
         if (!view) {
+            void this.ensureMarkdown()
             view = new AIChatView(this, session.id)
             this.#views.set(session.id, view)
             if (session.draft) view.input.value = session.draft

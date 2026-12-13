@@ -1,4 +1,4 @@
-import { HIGHLIGHT_COLORS } from './themes.js?v=pdfdom46'
+import { HIGHLIGHT_COLORS } from './themes.js'
 
 // First-class PDF surface: a single scroll container holding one
 // main-DOM <section> per PDF page (canvas + TextLayer + AnnotationLayer

@@ -183,12 +183,44 @@ const makeMarkdown = MarkdownIt => {
 }
 
 let markdown = null
-try {
-    if (typeof globalThis.markdownit === 'function') {
-        markdown = makeMarkdown(globalThis.markdownit)
-    }
-} catch {
-    markdown = null
+let loading = null
+
+const loadClassicScript = url => new Promise((resolve, reject) => {
+    const script = document.createElement('script')
+    script.src = url
+    script.async = true
+    script.addEventListener('load', () => resolve(), { once: true })
+    script.addEventListener('error', () => reject(new Error(`Could not load ${url}`)), { once: true })
+    document.head.append(script)
+})
+
+/**
+ * Load the Markdown and TeX engines only when the AI actually needs them.
+ * They are classic UMD bundles so their globals are available synchronously
+ * after the load resolves. Safe to call repeatedly; one request is shared.
+ */
+export const ensureMarkdown = () => {
+    if (markdown) return Promise.resolve(true)
+    if (loading) return loading
+    loading = (async () => {
+        try {
+            const markdownUrl = new URL('../../vendor/markdown-it/markdown-it.min.js', import.meta.url).href
+            const temmlUrl = new URL('../../vendor/temml/temml.min.js', import.meta.url).href
+            await Promise.all([
+                loadClassicScript(markdownUrl),
+                loadClassicScript(temmlUrl),
+            ])
+            if (typeof globalThis.markdownit === 'function') {
+                markdown = makeMarkdown(globalThis.markdownit)
+            }
+            return !!markdown
+        } catch {
+            return false
+        } finally {
+            loading = null
+        }
+    })()
+    return loading
 }
 
 export const renderMarkdown = value => {

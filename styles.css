@@ -2264,17 +2264,20 @@ foliate-view::part(foot) {
 .ai-diagram-loading { color: var(--ink-faint); font-size: 11.5px; }
 .ai-diagram-error { color: var(--danger); font-size: 11.5px; line-height: 1.45; }
 .ai-msg-error .ai-bubble { color: var(--danger); }
-.ai-cites { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.ai-cites { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
 .ai-cite {
-    border: 1px solid var(--border);
-    background: var(--surface);
+    border: 0;
+    background: transparent;
     color: var(--ink-muted);
-    border-radius: 999px;
-    padding: 2px 7px;
-    font-size: 10.5px;
+    border-radius: 0;
+    padding: 0;
+    font: inherit;
+    font-size: 11px;
+    text-decoration: underline;
+    text-underline-offset: 3px;
     cursor: pointer;
 }
-.ai-cite:hover { color: var(--ink); border-color: var(--border-strong); }
+.ai-cite:hover { color: var(--ink); }
 .ai-cites-toggle {
     border: 0;
     background: transparent;
@@ -2287,7 +2290,7 @@ foliate-view::part(foot) {
     cursor: pointer;
 }
 .ai-cites-toggle:hover { color: var(--ink); }
-.ai-cites-list { display: flex; flex-wrap: wrap; gap: 5px; width: 100%; }
+.ai-cites-list { display: flex; flex-wrap: wrap; gap: 10px; width: 100%; }
 .ai-status {
     padding: 6px 12px;
     border-top: 1px solid var(--border);

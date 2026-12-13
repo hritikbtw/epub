@@ -11,7 +11,7 @@ const mounted = new WeakMap()
 
 const loadPele = () => {
     if (!pelePromise) {
-        pelePromise = import('../../vendor/pele/pele.js?v=ai30')
+        pelePromise = import('../../vendor/pele/pele.js')
     }
     return pelePromise
 }

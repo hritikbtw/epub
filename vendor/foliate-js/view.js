@@ -104,7 +104,7 @@ export const makeBook = async file => {
         }
     }
     else if (await isPDF(file)) {
-        const { makePDF } = await import('./pdf.js?v=pdfdom46')
+        const { makePDF } = await import('./pdf.js')
         book = await makePDF(file)
     }
     else {
@@ -255,7 +255,7 @@ export class View extends HTMLElement {
             await import('./fixed-layout.js')
             this.renderer = document.createElement('foliate-fxl')
         } else {
-            await import('./paginator.js?v=pdfdom46')
+            await import('./paginator.js')
             this.renderer = document.createElement('foliate-paginator')
         }
         this.renderer.setAttribute('exportparts', 'head,foot,filter')

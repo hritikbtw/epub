@@ -7,7 +7,7 @@
 // The transcript is rendered once more in full on finish to guarantee correct
 // Markdown across block boundaries.
 
-import { renderMarkdown } from './markdown.js?v=ai30'
+import { renderMarkdown } from './markdown.js'
 
 const FENCE_RE = /^(`{3,}|~{3,})/
 const CLOSE_FENCE_RE = /^(`{3,}|~{3,})\s*$/

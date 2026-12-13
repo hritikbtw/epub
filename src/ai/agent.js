@@ -38,15 +38,15 @@
 // 'aborted' when abort() is called. Nothing is persisted for a failed or
 // aborted turn, so the user can simply retry.
 
-import { buildSystemPrompt } from './prompt.js?v=ai30'
+import { buildSystemPrompt } from './prompt.js'
 import {
   TOOL_SCHEMAS,
   executeToolCall,
   parseToolArguments,
   citationsForPages,
-} from './tools.js?v=ai30'
+} from './tools.js'
 
-export { buildSystemPrompt } from './prompt.js?v=ai30'
+export { buildSystemPrompt } from './prompt.js'
 export {
   TOOL_SCHEMAS,
   TOOL_NAMES,
@@ -55,7 +55,7 @@ export {
   parseToolArguments,
   normalizeSearchResults,
   citationsForPages,
-} from './tools.js?v=ai30'
+} from './tools.js'
 
 export const DEFAULT_ENDPOINT = ''
 export const DEFAULT_MODEL = ''

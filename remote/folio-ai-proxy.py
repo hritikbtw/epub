@@ -105,12 +105,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self._json(
                 200,
-                {
-                    "ok": True,
-                    "upstreamKeyConfigured": bool(UPSTREAM_KEY),
-                    "upstreamConfigured": bool(UPSTREAM_URL),
-                    "clientTokenConfigured": bool(CLIENT_TOKEN),
-                },
+                {"ok": True},
             )
             return
         if path != "/v1/models":
@@ -169,22 +164,29 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(header[len(prefix):].strip(), CLIENT_TOKEN)
 
+    def _reject_post(self, status: int, payload: dict) -> None:
+        # This response is sent before the request body is consumed. Keep-alive
+        # would make the unread JSON body look like the next request line and
+        # BaseHTTPRequestHandler would write it to the journal. Close instead.
+        self.close_connection = True
+        self._json(status, payload)
+
     def do_POST(self):
         if urlparse(self.path).path != "/v1/chat/completions":
-            self._json(404, {"error": {"message": "not found"}})
+            self._reject_post(404, {"error": {"message": "not found"}})
             return
         if not UPSTREAM_URL:
-            self._json(503, {"error": {"message": "Upstream URL is not configured."}})
+            self._reject_post(503, {"error": {"message": "Upstream URL is not configured."}})
             return
         if not UPSTREAM_KEY:
-            self._json(503, {"error": {"message": "Upstream credential is not configured."}})
+            self._reject_post(503, {"error": {"message": "Upstream credential is not configured."}})
             return
         origin = self.headers.get("Origin")
         if origin and not allowed_origin(origin):
-            self._json(403, {"error": {"message": "Origin is not allowed."}})
+            self._reject_post(403, {"error": {"message": "Origin is not allowed."}})
             return
         if not self._authorized():
-            self._json(401, {"error": {"message": "Invalid or missing API token."}})
+            self._reject_post(401, {"error": {"message": "Invalid or missing API token."}})
             return
 
         try:
@@ -192,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         if length <= 0 or length > MAX_BODY:
-            self._json(413 if length > MAX_BODY else 400, {
+            self._reject_post(413 if length > MAX_BODY else 400, {
                 "error": {"message": "Invalid request body size."}
             })
             return

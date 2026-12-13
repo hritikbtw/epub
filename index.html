@@ -11,9 +11,9 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400..600;1,400..600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Literata:ital,opsz,wght@0,7..72,400..600;1,7..72,400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400..600&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="./styles.css?v=pdfdom46">
+    <link rel="stylesheet" href="./styles.css">
     <!-- Local MathML styles for Temml. The font is vendored beside it. -->
-    <link rel="stylesheet" href="./vendor/temml/Temml-Local.css?v=ai30">
+    <link rel="stylesheet" href="./vendor/temml/Temml-Local.css">
     <!-- Vendored PDF.js layer styles for the main-DOM PdfPageStack.
          Scoped to .textLayer/.annotationLayer, so EPUBs are unaffected. -->
     <link rel="stylesheet" href="./vendor/foliate-js/vendor/pdfjs/text_layer_builder.css">
@@ -551,10 +551,6 @@
     <!-- Toasts -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-    <!-- Local Markdown and TeX engines for AI answers. Pele is imported
-         lazily by src/ai/diagrams.js only when a Mermaid fence appears. -->
-    <script src="./vendor/markdown-it/markdown-it.min.js?v=ai30"></script>
-    <script src="./vendor/temml/temml.min.js?v=ai30"></script>
-    <script type="module" src="./src/app.js?v=pdfdom46"></script>
+    <script type="module" src="./src/app.js"></script>
 </body>
 </html>

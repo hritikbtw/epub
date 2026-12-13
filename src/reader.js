@@ -1,20 +1,20 @@
-import '../vendor/foliate-js/view.js?v=pdfdom46'
-import { Overlayer } from '../vendor/foliate-js/overlayer.js?v=pdfdom46'
-import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js?v=pdfdom46'
-import { ContinuousScroller } from './continuous-scroll.js?v=pdfdom46'
-import { PdfPageStack, isPdfLocator, pdfLocatorPage } from './pdf-stack.js?v=pdfdom46'
-import { AIPanel } from './ai/panel.js?v=ai30'
-import { EpubAiContext } from './ai/epub-context.js?v=ai30'
+import '../vendor/foliate-js/view.js'
+import { Overlayer } from '../vendor/foliate-js/overlayer.js'
+import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js'
+import { ContinuousScroller } from './continuous-scroll.js'
+import { PdfPageStack, isPdfLocator, pdfLocatorPage } from './pdf-stack.js'
+import { AIPanel } from './ai/panel.js'
+import { EpubAiContext } from './ai/epub-context.js'
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
-} from './themes.js?v=pdfdom46'
+} from './themes.js'
 import {
     getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
-} from './db.js?v=pdfdom46'
+} from './db.js'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
-} from './utils.js?v=pdfdom46'
+} from './utils.js'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
 
