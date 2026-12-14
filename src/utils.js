@@ -92,20 +92,36 @@ export const debounce = (fn, wait = 200) => {
 export const uid = () =>
     (crypto.randomUUID ? crypto.randomUUID() : `id-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`)
 
-// Fast deterministic fingerprint from file size + first 16KB + name
+// Fast deterministic content fingerprint from file size + first 16KB + last
+// 4KB + 4KB at the file midpoint. Filename is deliberately excluded so
+// renaming the same bytes still dedupes; the tail/mid samples distinguish
+// same-size documents that share a PDF header but differ elsewhere.
 export const fingerprintFile = async file => {
-    const head = new Uint8Array(await file.slice(0, 16384).arrayBuffer())
-    let h1 = 0xdeadbeef ^ file.size
-    let h2 = 0x41c6ce57 ^ file.size
-    for (let i = 0; i < head.length; i++) {
-        const ch = head[i]
+    const size = Number(file.size) || 0
+    const midStart = Math.max(0, Math.floor(size / 2) - 2048)
+    const [headBuf, tailBuf, midBuf] = await Promise.all([
+        file.slice(0, 16384).arrayBuffer(),
+        file.slice(Math.max(0, size - 4096)).arrayBuffer(),
+        file.slice(midStart, midStart + 4096).arrayBuffer(),
+    ])
+    const head = new Uint8Array(headBuf)
+    const tail = new Uint8Array(tailBuf)
+    const mid = new Uint8Array(midBuf)
+    let h1 = 0xdeadbeef ^ size
+    let h2 = 0x41c6ce57 ^ size
+    const mix = ch => {
         h1 = Math.imul(h1 ^ ch, 2654435761)
         h2 = Math.imul(h2 ^ ch, 1597334677)
     }
+    for (let i = 0; i < head.length; i++) mix(head[i])
+    mix(0xff) // separate head, tail and midpoint windows
+    for (let i = 0; i < tail.length; i++) mix(tail[i])
+    mix(0xfd)
+    for (let i = 0; i < mid.length; i++) mix(mid[i])
     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
     const hash = (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36)
-    return `bk-${hash}-${file.size.toString(36)}`
+    return `bk-${hash}-${size.toString(36)}`
 }
 
 // Bespoke literary cloth palettes for books without cover art

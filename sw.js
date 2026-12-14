@@ -5,7 +5,7 @@
    offline fallback to the cached shell. Cross-origin requests (AI
    endpoints, lookup APIs) and Range requests are never intercepted. */
 
-const CACHE_VERSION = 'folio-static-v15'
+const CACHE_VERSION = 'folio-static-v16'
 
 const CORE = [
     './',

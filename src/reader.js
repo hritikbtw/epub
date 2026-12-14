@@ -9,7 +9,7 @@ import {
     buildBookCSS, applyAppTheme, saveSettings,
 } from './themes.js'
 import {
-    getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress, updateBookCover,
+    getBook, getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress, updateBookCover,
 } from './db.js'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
@@ -37,6 +37,34 @@ const isBareChapterNumber = label => {
     return /^(?:chapter|ch\.?|part|section|book)?\s*(?:\d+|[ivxlcdm]+)\.?:?$/i.test(s)
 }
 
+// Display fraction down a page (0 top .. 1 bottom) for a PDF destination
+// whose `top`/`left` are in unrotated user-space points. Mirrors the
+// PdfPageStack #withDestOffset rotation table so TOC entries on rotated
+// pages select the right chapter. `dims` are display dims from
+// book.getPageDims() (already swapped for 90/270).
+const pdfDestDisplayFraction = (dims, top, left) => {
+    if (!dims) return 0
+    const w = Number(dims.width) || 0
+    const h = Number(dims.height) || 0
+    if (!(w > 0 && h > 0)) return 0
+    const rawRot = Number(dims.rotation) || 0
+    const quarter = Math.abs(rawRot) <= 3
+        ? ((Math.round(rawRot) % 4) + 4) % 4
+        : ((Math.round(rawRot / 90) % 4) + 4) % 4
+    const rot = quarter * 90
+    const swapped = rot === 90 || rot === 270
+    const unrotW = swapped ? h : w
+    const unrotH = swapped ? w : h
+    const t = typeof top === 'number' && Number.isFinite(top) ? top : null
+    const l = typeof left === 'number' && Number.isFinite(left) ? left : null
+    let frac = 0
+    if (rot === 180) frac = t != null && unrotH > 0 ? 1 - t / unrotH : 0
+    else if (rot === 90) frac = l != null && unrotW > 0 ? l / unrotW : 0
+    else if (rot === 270) frac = l != null && unrotW > 0 ? 1 - l / unrotW : 0
+    else frac = t != null && unrotH > 0 ? t / unrotH : 0
+    return Math.max(0, Math.min(1, Number.isFinite(frac) ? frac : 0))
+}
+
 export class ReaderController {
     view = null
     surface = null
@@ -55,6 +83,9 @@ export class ReaderController {
     #activeSelection = null
     #activeAnnotation = null
     #currentLocation = null
+    #currentChapter = null
+    #tocEntriesByPage = new Map()
+    #tocEntriesSorted = []
     #restoringLocation = false
     #footnoteHandler = new FootnoteHandler()
     #footnoteView = null
@@ -104,6 +135,8 @@ export class ReaderController {
     #focusMode = false
     #headerScrollCleanup = null
     #lastScrollTop = 0
+    #scrollMetrics = ''
+    #headerTransitionUntil = 0
     #headerAutoHidden = false
     #headerHovering = false
     #headerHideTimer = null
@@ -315,10 +348,14 @@ export class ReaderController {
             document.getElementById('reader-view')?.classList.remove('is-selecting')
         }, true)
         window.addEventListener('pagehide', () => {
+            this.#flushSurfaceProgress()
             this.#persistProgress().catch(() => {})
         })
         document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'hidden') this.#persistProgress().catch(() => {})
+            if (document.visibilityState === 'hidden') {
+                this.#flushSurfaceProgress()
+                this.#persistProgress().catch(() => {})
+            }
         })
 
         // Appearance, Selection, Annotation
@@ -743,6 +780,8 @@ export class ReaderController {
 
         this.#headerScrollCleanup?.()
         this.#lastScrollTop = contEl.scrollTop
+        this.#scrollMetrics = this.#scrollMetricsFor(contEl)
+        this.#headerTransitionUntil = 0
         // Direction of the last handled scroll event (-1/0/1). The
         // popover check only matters when direction flips to downward:
         // repeated downward events in the same run would otherwise
@@ -754,11 +793,24 @@ export class ReaderController {
             const top = contEl.scrollTop
             const delta = top - this.#lastScrollTop
             this.#lastScrollTop = top
+            const metrics = this.#scrollMetricsFor(contEl)
+            const prevMetrics = this.#scrollMetrics
+            this.#scrollMetrics = metrics
             // A PDF pinch commit rewrites scrollTop/scrollLeft; hiding
             // the header in response would shift the stage under the
             // reader's fingers. PdfPageStack holds this off briefly
-            // around the gesture (no-op for the EPUB surface).
-            if (this.surface?.isPinchUiHeld?.()) return
+            // around the gesture (no-op for the EPUB surface). Optional
+            // surface flags cover relayout/anchor restores as well.
+            if (this.surface?.isPinchUiHeld?.()
+                || this.surface?.isRestoringScroll?.()
+                || this.surface?.isRelayouting?.()
+                || performance.now() < this.#headerTransitionUntil) return
+            // Layout reflows (window resize, drawer/docked-AI toggle, page
+            // width preset, PDF anchor restores, bottom-pin max changes)
+            // rewrite scrollTop without user intent. Comparing the scroll
+            // geometry catches those before they can flip the header and
+            // start a header-height/max-scroll feedback loop.
+            if (prevMetrics && metrics !== prevMetrics) return
             if (Math.abs(delta) < 4) return
             if (top <= 4) {
                 lastScrollDir = 0
@@ -788,11 +840,20 @@ export class ReaderController {
         this.#headerScrollCleanup = () => contEl.removeEventListener('scroll', onHeaderScroll)
     }
 
+    // Scroll geometry signature used to distinguish user scrolling from
+    // layout-driven scrollTop rewrites (width/height/scrollHeight changes).
+    #scrollMetricsFor(contEl) {
+        if (!contEl) return ''
+        return `${contEl.clientWidth}x${contEl.clientHeight}:${contEl.scrollHeight}:${contEl.scrollWidth}`
+    }
+
     #deactivateSurface() {
         this.surface?.destroy()
         this.surface = null
         this.#headerScrollCleanup?.()
         this.#headerScrollCleanup = null
+        this.#scrollMetrics = ''
+        this.#headerTransitionUntil = 0
         const contEl = document.getElementById('continuous-stage')
         if (contEl) {
             contEl.hidden = true
@@ -1466,6 +1527,26 @@ export class ReaderController {
         this.#footnoteHref = null
     }
 
+    // Cheap liveness probe for a cached/threaded book. PDF adapters reject
+    // every public method after a failed/superseding makePDF attempt
+    // ('PDF book is closed'); an alive adapter answers resolveHref locally.
+    async #bookIsAlive(book) {
+        if (!book) return false
+        if (book.isDead === true || book.destroyed === true) return false
+        if (typeof book.isAlive === 'function') {
+            try { return (await book.isAlive()) !== false } catch { return false }
+        }
+        if (book.isPDF && typeof book.resolveHref === 'function') {
+            try {
+                await book.resolveHref('#__folio_alive_probe__')
+                return true
+            } catch {
+                return false
+            }
+        }
+        return true
+    }
+
     // `book` is an optional ready-made foliate book (from import-time
     // metadata extraction, or the 1-entry session cache): foliate's
     // view.open() accepts a book object directly and only calls
@@ -1477,14 +1558,38 @@ export class ReaderController {
         this.close()
         const gen = ++this.#openGen
         this.#bookFullyOpen = false
-        this.bookRecord = bookRecord
-        this.#restoringLocation = true
 
         const cachedBook = this.#bookCache?.id === bookRecord.id ? this.#bookCache.book : null
         if (this.#bookCache && !cachedBook) this.#evictBookCache()
         this.#bookCache = null
         if (book && cachedBook && book !== cachedBook) this.#destroyBookObject(cachedBook)
-        const suppliedBook = book || cachedBook
+        let suppliedBook = book || cachedBook
+        if (suppliedBook) {
+            const alive = await this.#bookIsAlive(suppliedBook)
+            if (gen !== this.#openGen) {
+                if (!this.#deadBooks.has(suppliedBook)) this.#destroyBookObject(suppliedBook)
+                return
+            }
+            if (!alive) {
+                // A later makePDF attempt (e.g. importing a bad PDF) marks
+                // previously built PDF adapters dead. Drop the stale cached
+                // adapter and fall back to a fresh getBook()+makeBook path.
+                if (!this.#deadBooks.has(suppliedBook)) {
+                    this.#deadBooks.add(suppliedBook)
+                    this.#destroyBookObject(suppliedBook)
+                }
+                suppliedBook = null
+            }
+        }
+        if (!suppliedBook && !bookRecord.file && bookRecord.id) {
+            try {
+                const full = await getBook(bookRecord.id)
+                if (gen !== this.#openGen) return
+                if (full) bookRecord = full
+            } catch { /* fall back to the record as-is */ }
+        }
+        this.bookRecord = bookRecord
+        this.#restoringLocation = true
 
         const stage = document.getElementById('reader-stage')
         const loading = document.getElementById('reader-loading')
@@ -1508,6 +1613,7 @@ export class ReaderController {
 
         try {
             this.#annotations = bookRecord.id ? await getAnnotations(bookRecord.id) : []
+            if (gen !== this.#openGen) return
             this.#rebuildAnnotationMap()
 
             view.addEventListener('load', e => this.#onSectionLoad(e.detail))
@@ -1665,10 +1771,13 @@ export class ReaderController {
                 this.#deadBooks.add(failedBook)
                 this.#destroyBookObject(failedBook)
             }
+            if (bookRecord?.id) this.invalidateCachedBook(bookRecord.id)
             throw err
         } finally {
-            this.#restoringLocation = false
-            if (loading) loading.hidden = true
+            if (gen === this.#openGen) {
+                this.#restoringLocation = false
+                if (loading) loading.hidden = true
+            }
         }
     }
 
@@ -1730,16 +1839,22 @@ export class ReaderController {
     // Drop the session-cached book for a record (e.g. it was deleted
     // from the library), destroying it so it cannot be resurrected.
     invalidateCachedBook(id) {
-        if (this.#bookCache?.id === id) this.#evictBookCache()
+        // id == null invalidates whichever book is cached (app-level signal
+        // that a new makePDF attempt may have invalidated its adapter).
+        if (id == null || this.#bookCache?.id === id) this.#evictBookCache()
     }
 
     close() {
         // Invalidate any in-flight open()/segment build (see #openGen).
         this.#openGen++
+        // Capture/persist the live surface BEFORE tearing down panels/layout:
+        // hiding a docked AI panel or drawer can reflow the stage and would
+        // make the DOM-derived locator describe the wrong scroll position.
+        this.#flushSurfaceProgress()
+        this.#persistProgress().catch(() => {})
         this.#syncAiPanel(null, null)
         this.#epubAiContext?.destroy()
         this.#epubAiContext = null
-        this.#persistProgress().catch(() => {})
         this.#restoringLocation = false
         document.removeEventListener('keydown', this.#boundKeydown)
         document.removeEventListener('click', this.#boundDocClick)
@@ -1814,6 +1929,11 @@ export class ReaderController {
         }
         this.bookRecord = null
         this.#currentLocation = null
+        this.#currentChapter = null
+        this.#tocEntriesByPage.clear()
+        this.#tocEntriesSorted = []
+        this.#scrollMetrics = ''
+        this.#headerTransitionUntil = 0
         this.#annotations = []
         document.getElementById('reader-view')?.classList.remove('pdf-mode')
         this.#syncAppearanceUI()
@@ -2002,7 +2122,198 @@ export class ReaderController {
         }, { passive: true })
     }
 
-    #onRelocate(detail) {
+    // Read the current PDF scroll state directly from the live page boxes.
+    // The locator uses the page at the STAGE TOP (matching restore math:
+    // entryTop + y*height), while progress keeps the stack's 100px probe
+    // and clamps to exactly 1.0 at maxScroll.
+    #readPdfScrollStateFromDom() {
+        if (!this.isContinuousMode || !this.#isPdfBook()) return null
+        const cont = document.getElementById('continuous-stage')
+        if (!cont) return null
+        const pages = cont.querySelectorAll('.pdf-page')
+        const count = pages.length
+        if (!count) return null
+        const cr = cont.getBoundingClientRect()
+        const st = cont.scrollTop
+        const rectAt = i => pages[i].getBoundingClientRect()
+
+        // Page containing the stage top: last page whose top <= stage top.
+        let lo = 0
+        let hi = count - 1
+        let locIdx = 0
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1
+            if (rectAt(mid).top - cr.top <= 0.5) {
+                locIdx = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        const locRect = rectAt(locIdx)
+        const locTopContent = locRect.top - cr.top + st
+        const locHeight = locRect.height
+        const y = locHeight > 0
+            ? Math.max(0, Math.min(1, (st - locTopContent) / locHeight))
+            : 0
+        const rawPage = pages[locIdx].dataset.pageIndex
+        const page = rawPage != null && Number.isInteger(Number(rawPage))
+            ? Number(rawPage) : locIdx
+
+        const maxScroll = Math.max(0, cont.scrollHeight - cont.clientHeight)
+        const atBottom = maxScroll <= 0 ? true : st >= maxScroll - 1
+        let fraction = 1
+        if (!atBottom) {
+            const probeOffset = 100
+            let plo = 0
+            let phi = count - 1
+            let probeIdx = 0
+            while (plo <= phi) {
+                const mid = (plo + phi) >> 1
+                if (rectAt(mid).top - cr.top <= probeOffset + 0.5) {
+                    probeIdx = mid
+                    plo = mid + 1
+                } else {
+                    phi = mid - 1
+                }
+            }
+            const pRect = rectAt(probeIdx)
+            const pTopContent = pRect.top - cr.top + st
+            const pH = pRect.height
+            const lastRect = rectAt(count - 1)
+            const padTop = parseFloat(getComputedStyle(cont).paddingTop) || 0
+            const total = Math.max(1, (lastRect.bottom - cr.top + st) - padTop)
+            const before = Math.max(0, pTopContent - padTop)
+            const probeFrac = pH > 0
+                ? Math.max(0, Math.min(1, (st + probeOffset - pTopContent) / pH))
+                : 0
+            fraction = Math.max(0, Math.min(1, (before + probeFrac * pH) / total))
+        }
+        return {
+            page,
+            y: Math.round(y * 1e6) / 1e6,
+            fraction: Math.round(fraction * 1e6) / 1e6,
+        }
+    }
+
+    // Canonicalize continuous-PDF relocation details so progress reaches
+    // 100% at maxScroll and the saved locator matches restore math even near
+    // page boundaries (the stack's probe page can be one page ahead).
+    #normalizeContinuousPdfDetail(detail) {
+        if (!this.isContinuousMode || !this.#isPdfBook()) return detail
+        const state = this.#readPdfScrollStateFromDom()
+        if (!state) return detail
+        const base = detail && typeof detail === 'object' ? detail : {}
+        const prevLoc = isPdfLocator(base.pdfLocation) ? base.pdfLocation : null
+        const pdfLocation = { v: 1, kind: 'pdf', page: state.page, y: state.y }
+        if (prevLoc && prevLoc.page === state.page && Number.isFinite(prevLoc.textOffset)) {
+            pdfLocation.textOffset = prevLoc.textOffset
+        }
+        return {
+            ...base,
+            fraction: state.fraction,
+            pdfLocation,
+            index: state.page,
+            sectionPos: state.page,
+            sectionCount: base.sectionCount ?? this.surface?.getPageCount?.() ?? undefined,
+        }
+    }
+
+    // Best-effort flush before close/pagehide. Stack lanes can expose a
+    // synchronous flushProgress()/flushScrollProgress() to drain the 90ms
+    // scroll debounce; the DOM read below still updates the persisted
+    // PDF locator/fraction when that API is absent.
+    #flushSurfaceProgress() {
+        const surface = this.surface
+        if (!surface) return
+        try {
+            if (typeof surface.flushProgress === 'function') surface.flushProgress()
+            else if (typeof surface.flushScrollProgress === 'function') surface.flushScrollProgress()
+        } catch { /* best-effort */ }
+        if (!this.isContinuousMode || !this.#isPdfBook()) return
+        if (!this.#currentLocation) return
+        const detail = this.#normalizeContinuousPdfDetail(this.#currentLocation)
+        if (!detail) return
+        this.#currentLocation = detail
+        const fraction = typeof detail.fraction === 'number' && !Number.isNaN(detail.fraction)
+            ? Math.max(0, Math.min(1, detail.fraction)) : 0
+        this.#currentChapter = this.#resolveCurrentChapter(detail, fraction)
+    }
+
+    #resolveCurrentChapter(detail, fraction) {
+        if (this.#isPdfBook() && this.#tocEntriesSorted.length) {
+            const loc = detail?.pdfLocation
+            if (isPdfLocator(loc)) {
+                const page = loc.page
+                const y = typeof loc.y === 'number' && Number.isFinite(loc.y) ? loc.y : 0
+                let selected = null
+                for (const entry of this.#tocEntriesSorted) {
+                    if (entry.page < page
+                        || (entry.page === page && entry.pageFrac <= y + 0.002)) {
+                        selected = entry
+                    } else {
+                        break
+                    }
+                }
+                if (selected) {
+                    if (selected.chapter) return selected.chapter
+                    const idx = this.#tocEntriesSorted.indexOf(selected)
+                    const next = this.#tocEntriesSorted[idx + 1]
+                    const endFrac = next
+                        ? Math.max(selected.startFrac + 0.0001, next.startFrac)
+                        : 1
+                    return {
+                        ...selected,
+                        startFrac: selected.startFrac,
+                        endFrac,
+                        weight: Math.max(0.004, endFrac - selected.startFrac),
+                        fromTOC: true,
+                    }
+                }
+                // Before the first TOC destination: Front Matter / the
+                // leading fallback chapter, never the first TOC entry.
+                return this.#chapters[0] || null
+            }
+        }
+        return this.#findChapterAtFraction(fraction)
+    }
+
+    #chapterLabelFor(current, detail = this.#currentLocation) {
+        const currentLabel = current?.label?.trim() || ''
+        const detailLabel = detail?.tocItem?.label?.trim() || ''
+        if (this.#isPdfBook() && this.#tocEntriesSorted.length) {
+            return currentLabel || detailLabel
+        }
+        return current?.fromTOC ? currentLabel : detailLabel || currentLabel
+    }
+
+    #currentChapterLabel(fallback = '') {
+        return this.#chapterLabelFor(this.#currentChapter, this.#currentLocation) || fallback
+    }
+
+    #tocHrefForLocation(detail, current) {
+        if (this.#isPdfBook() && this.#tocEntriesSorted.length) {
+            return current?.href || null
+        }
+        return current?.href || detail?.tocItem?.href || null
+    }
+
+    #updateChapterHeader(detail, current, fraction) {
+        const pct = percentFmt.format(fraction)
+        const chapterLabel = this.#chapterLabelFor(current, detail)
+        let chapterPct = ''
+        if (current) {
+            const span = Math.max(0.0001, current.endFrac - current.startFrac)
+            const local = Math.max(0, Math.min(1, (fraction - current.startFrac) / span))
+            chapterPct = percentFmt.format(local)
+        }
+        document.getElementById('reader-chapter-title').textContent = chapterLabel
+        document.getElementById('dock-chapter').textContent = chapterLabel || this.bookRecord?.title || ''
+        document.getElementById('dock-progress').textContent = chapterPct ? `${pct}/${chapterPct}` : pct
+    }
+
+    #onRelocate(rawDetail) {
+        const detail = this.#normalizeContinuousPdfDetail(rawDetail)
         this.#currentLocation = detail
         this.#hideSelectionPopover()
         this.#hideAnnotationPopover()
@@ -2014,26 +2325,12 @@ export class ReaderController {
         const fraction = typeof detail.fraction === 'number' && !Number.isNaN(detail.fraction)
             ? Math.max(0, Math.min(1, detail.fraction))
             : 0
-        const pct = percentFmt.format(fraction)
-        const current = this.#findChapterAtFraction(fraction)
-        const detailLabel = detail.tocItem?.label?.trim() || ''
-        const chapterLabel = current?.fromTOC
-            ? current.label
-            : detailLabel || current?.label || ''
-
-        let chapterPct = ''
-        if (current) {
-            const span = Math.max(0.0001, current.endFrac - current.startFrac)
-            const local = Math.max(0, Math.min(1, (fraction - current.startFrac) / span))
-            chapterPct = percentFmt.format(local)
-        }
-
-        document.getElementById('reader-chapter-title').textContent = chapterLabel
-        document.getElementById('dock-chapter').textContent = chapterLabel || this.bookRecord?.title || ''
-        document.getElementById('dock-progress').textContent = chapterPct ? `${pct}/${chapterPct}` : pct
+        const current = this.#resolveCurrentChapter(detail, fraction)
+        this.#currentChapter = current
+        this.#updateChapterHeader(detail, current, fraction)
 
         this.#updateProgressBars(fraction)
-        this.#highlightCurrentTOC(detail.tocItem?.href)
+        this.#highlightCurrentTOC(this.#tocHrefForLocation(detail, current))
         this.#updateRunningMarginals()
         this.#updateBookmarkButton()
         if (!this.#restoringLocation) this.#saveProgressDebounced()
@@ -2146,10 +2443,10 @@ export class ReaderController {
             await updateBookProgress(this.bookRecord.id, { lastOpenedAt })
             return
         }
-        const { cfi, fraction, tocItem } = this.#currentLocation
+        const { cfi, fraction } = this.#currentLocation
         const patch = {
             fraction: typeof fraction === 'number' && !Number.isNaN(fraction) ? fraction : (this.bookRecord.fraction || 0),
-            chapterTitle: tocItem?.label?.trim() || this.bookRecord.chapterTitle || '',
+            chapterTitle: this.#currentChapterLabel() || this.bookRecord.chapterTitle || '',
             lastOpenedAt: Date.now(),
         }
         if (this.#isPdfBook()) {
@@ -2192,7 +2489,6 @@ export class ReaderController {
         const leaves = items => items.flatMap(item =>
             item.subitems?.length ? leaves(item.subitems) : [item])
 
-        const chapterMap = new Map()
         // Resolve destinations with bounded concurrency (PDF outlines can
         // have hundreds of leaves; serial resolution gated book open).
         const leafItems = leaves(book.toc || [])
@@ -2206,32 +2502,104 @@ export class ReaderController {
         const workers = Array.from({ length: Math.min(8, leafItems.length) }, async () => {
             while (cursor < leafItems.length) {
                 const i = cursor++
-                try { resolvedItems[i] = await book.resolveHref?.(leafItems[i].href) }
-                catch { resolvedItems[i] = null }
+                try {
+                    const item = leafItems[i]
+                    if (typeof book.resolveDestination === 'function') {
+                        resolvedItems[i] = await book.resolveDestination(item.href)
+                    } else {
+                        resolvedItems[i] = await book.resolveHref?.(item.href)
+                    }
+                } catch {
+                    resolvedItems[i] = null
+                }
             }
         })
         await Promise.all(workers)
         // Superseded while resolving destinations: do not assign this
-        // book's chapters/segments over the current book's. (No await
-        // between here and the assignments below, so one check covers
-        // both.)
+        // book's chapters/segments over the current book's.
         if (segGen !== this.#openGen || this.view !== segView) return
+
+        const rawEntries = []
         leafItems.forEach((item, i) => {
             const resolved = resolvedItems[i]
-            if (!resolved || typeof resolved.index !== 'number') return
-            const startFrac = fractions[resolved.index]
-            if (typeof startFrac !== 'number') return
-            chapterMap.set(resolved.index, {
-                startFrac,
+            if (!resolved) return
+            const page = typeof resolved.index === 'number' ? resolved.index
+                : typeof resolved.page === 'number' ? resolved.page
+                    : typeof resolved.dest?.page === 'number' ? resolved.dest.page : null
+            if (!Number.isInteger(page) || page < 0) return
+            let top = resolved.top ?? resolved.offsetTopPt
+            if (top == null) top = resolved.dest?.top ?? resolved.dest?.topPt
+            let left = resolved.left ?? resolved.offsetLeftPt
+            if (left == null) left = resolved.dest?.left ?? resolved.dest?.leftPt
+            rawEntries.push({
+                page,
+                top: typeof top === 'number' && Number.isFinite(top) ? top : null,
+                left: typeof left === 'number' && Number.isFinite(left) ? left : null,
                 label: item.label,
-                bookIndex: resolved.index,
-                fromTOC: true,
+                href: item.href,
+                order: i,
             })
         })
 
+        // PDF destinations carry a per-page top offset; resolve page dims to
+        // turn it into a display fraction (rotation-aware).
+        const dimsByPage = new Map()
+        if (book.isPDF && typeof book.getPageDims === 'function') {
+            const needDims = new Set(rawEntries.filter(e => e.top != null).map(e => e.page))
+            await Promise.all([...needDims].map(async page => {
+                try { dimsByPage.set(page, await book.getPageDims(page)) } catch { /* keep page top */ }
+            }))
+            if (segGen !== this.#openGen || this.view !== segView) return
+        }
+        const pageCount = fractions.length > 1 ? fractions.length - 1
+            : (book.pageCount || book.sections?.length || 0)
+        const tocEntries = rawEntries.map(entry => {
+            const dims = dimsByPage.get(entry.page)
+            const pageFrac = entry.top != null && dims
+                ? pdfDestDisplayFraction(dims, entry.top, entry.left) : 0
+            const pageStart = typeof fractions[entry.page] === 'number'
+                ? fractions[entry.page]
+                : (pageCount > 0 ? entry.page / pageCount : 0)
+            const pageEnd = typeof fractions[entry.page + 1] === 'number'
+                ? fractions[entry.page + 1]
+                : (pageCount > 0 ? (entry.page + 1) / pageCount : 1)
+            const pageSpan = Math.max(0, pageEnd - pageStart)
+            return {
+                page: entry.page,
+                pageFrac,
+                startFrac: Math.max(0, Math.min(0.999999, pageStart + pageFrac * pageSpan)),
+                label: entry.label,
+                href: entry.href,
+                order: entry.order,
+                bookIndex: entry.page,
+                fromTOC: true,
+            }
+        }).sort((a, b) => (a.startFrac - b.startFrac)
+            || (a.page - b.page) || (a.pageFrac - b.pageFrac) || (a.order - b.order))
+
+        const entriesByPage = new Map()
+        for (const entry of tocEntries) {
+            let list = entriesByPage.get(entry.page)
+            if (!list) {
+                list = []
+                entriesByPage.set(entry.page, list)
+            }
+            list.push(entry)
+        }
+
+        // EPUB keeps its old one-chapter-per-page fallback (only PDF has
+        // multiple TOC entries in one page with top offsets).
+        let chapterEntries = tocEntries
+        if (!this.#isPdfBook()) {
+            const lastByPage = new Map()
+            for (const entry of tocEntries) lastByPage.set(entry.page, entry)
+            chapterEntries = [...lastByPage.values()]
+                .sort((a, b) => a.startFrac - b.startFrac)
+        }
+
         const chapters = []
-        if (chapterMap.size >= 3) {
-            const items = [...chapterMap.values()].sort((a, b) => a.startFrac - b.startFrac)
+        if (chapterEntries.length >= 3) {
+            const items = chapterEntries.slice()
             if (items[0].startFrac > 0.0005) {
                 items.unshift({
                     startFrac: 0,
@@ -2241,16 +2609,19 @@ export class ReaderController {
                 })
             }
             for (let i = 0; i < items.length; i++) {
-                const startFrac = items[i].startFrac
+                const item = items[i]
+                const startFrac = item.startFrac
                 const endFrac = i + 1 < items.length ? items[i + 1].startFrac : 1
                 const span = endFrac - startFrac
                 if (span <= 0.0001) continue
-                chapters.push({
-                    ...items[i],
+                const chapter = {
+                    ...item,
                     startFrac,
                     endFrac,
                     weight: Math.max(0.004, span),
-                })
+                }
+                if (item.fromTOC) item.chapter = chapter
+                chapters.push(chapter)
             }
         } else {
             const count = Math.max(1, fractions.length)
@@ -2275,7 +2646,20 @@ export class ReaderController {
             }
         }
 
+        this.#tocEntriesByPage = entriesByPage
+        this.#tocEntriesSorted = tocEntries
         this.#chapters = chapters
+        if (this.#currentLocation) {
+            const fraction = typeof this.#currentLocation.fraction === 'number'
+                && !Number.isNaN(this.#currentLocation.fraction)
+                ? Math.max(0, Math.min(1, this.#currentLocation.fraction))
+                : 0
+            const current = this.#resolveCurrentChapter(this.#currentLocation, fraction)
+            this.#currentChapter = current
+            this.#updateChapterHeader(this.#currentLocation, current, fraction)
+            this.#highlightCurrentTOC(this.#tocHrefForLocation(this.#currentLocation, current))
+            this.#updateBookmarkButton()
+        }
 
         // Keep the rail to at most ten visual groups, but never split a chapter.
         const MAX_RAIL_SEGMENTS = 10
@@ -2684,7 +3068,7 @@ export class ReaderController {
                     page,
                     pdfLocation: isPdfLocator(loc) ? loc : { v: 1, kind: 'pdf', page, y: 0 },
                     cfi: null,
-                    chapter: this.#currentLocation.tocItem?.label?.trim() || 'Bookmark',
+                    chapter: this.#currentChapterLabel() || 'Bookmark',
                     fraction: this.#currentLocation.fraction ?? 0,
                     text: '',
                     note: '',
@@ -2818,7 +3202,7 @@ export class ReaderController {
                 text: sel.text,
                 note: '',
                 color: colorId || 'blue',
-                chapter: this.#currentLocation?.tocItem?.label?.trim() || '',
+                chapter: this.#currentChapterLabel() || '',
                 fraction: typeof sel.fraction === 'number' ? sel.fraction : (this.#currentLocation?.fraction ?? 0),
                 createdAt: Date.now(),
             }
@@ -3043,6 +3427,7 @@ export class ReaderController {
         }
 
         let totalMatches = 0
+        let searchSummary = null
         try {
             const theme = THEMES[this.settings.theme] || THEMES.light
             const isPdf = !!this.view?.book?.isPDF
@@ -3056,6 +3441,11 @@ export class ReaderController {
             for await (const res of results) {
                 if (token !== this.#searchToken) return
                 if (res === 'done') break
+                if (res.summary) {
+                    searchSummary = res.summary
+                    if (progressEl) progressEl.style.width = '100%'
+                    continue
+                }
                 if (res.progress != null && progressEl) {
                     progressEl.style.width = `${Math.round(res.progress * 100)}%`
                 } else if (res.subitems?.length) {
@@ -3092,11 +3482,30 @@ export class ReaderController {
                 }
             }
             if (token !== this.#searchToken) return
-            if (progressEl) progressEl.hidden = true
+            if (progressEl) {
+                // The PDF search generator emits a final progress-1 summary
+                // even when hit caps stop the scan early; show the bar
+                // completing before hiding it.
+                progressEl.style.width = '100%'
+                progressEl.hidden = false
+            }
             if (statusEl) {
-                statusEl.textContent = totalMatches
-                    ? `${totalMatches} ${totalMatches === 1 ? 'match' : 'matches'} in book`
-                    : `No matches found for "${query}"`
+                const shown = Number.isFinite(searchSummary?.shown)
+                    ? searchSummary.shown : totalMatches
+                const truncated = !!searchSummary?.truncated
+                if (!shown) {
+                    statusEl.textContent = `No matches found for "${query}"`
+                } else if (truncated) {
+                    statusEl.textContent = `${shown}+ matches (first ${shown} shown)`
+                } else {
+                    statusEl.textContent = `${shown} ${shown === 1 ? 'match' : 'matches'} in book`
+                }
+            }
+            if (progressEl) {
+                const doneToken = token
+                setTimeout(() => {
+                    if (doneToken === this.#searchToken) progressEl.hidden = true
+                }, 220)
             }
         } catch (err) {
             console.error('Search error:', err)
@@ -3113,9 +3522,11 @@ export class ReaderController {
         const progressEl = document.getElementById('search-progress-bar')
         const resultsEl = document.getElementById('search-results')
         const clearBtn = document.getElementById('book-search-clear')
+        const inputEl = document.getElementById('book-search-input')
         if (statusEl) statusEl.textContent = ''
         if (progressEl) progressEl.hidden = true
         if (resultsEl) resultsEl.innerHTML = ''
+        if (inputEl) inputEl.value = ''
         if (clearBtn) clearBtn.hidden = true
     }
 
@@ -3216,6 +3627,11 @@ export class ReaderController {
         // only ever toggled here, so the two cannot desync.)
         if (this.#focusMode === enabled) return
         this.#focusMode = enabled
+        // The header height transition (220ms) changes clientHeight /
+        // maxScroll; scrollTop rewrites during it are layout effects, not
+        // user direction changes. Hold header direction handling off until
+        // the transition settles.
+        this.#headerTransitionUntil = performance.now() + 260
         this.#elReaderView?.classList.toggle('focus-mode', enabled)
     }
 

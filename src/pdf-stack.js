@@ -91,6 +91,22 @@ const PIXEL_CAP = 16_777_216
 // memory of the second canvas.
 const BASE_FALLBACK_CAP = 8_388_608
 const SHARP_PIXEL_CAP = 10_485_760
+// Hard cap on a single canvas/bitmap edge. OffscreenCanvas/canvas backing
+// stores above this fail (or return blank) in Chromium on absurd page
+// dimensions (e.g. a 1000x2,000,000pt MediaBox); the stack and worker
+// both enforce it and fit the render inside the cap while keeping aspect.
+const RENDER_MAX_EDGE = 16_384
+// PdfPageStack's PDFium text layer is normalized to a fixed reference
+// font size (in --scale-factor units) and then scaled on BOTH axes to
+// the run's PDFium display box. A large reference font keeps the
+// measured advance/height precise and removes any dependence on
+// FPDFText_GetFontSize (which is the raw nominal font size and can be
+// wildly unscaled for text inside Form XObjects / CTMs, e.g. 240 vs an
+// actual 10pt glyph box). Keeping the reference font-size proportional
+// to --scale-factor preserves the CSS-only zoom/relayout rescale.
+const PDFIUM_TEXT_REF_FONT_SIZE = 100
+const PDFIUM_TEXT_SCALE_MIN = 0.02
+const PDFIUM_TEXT_SCALE_MAX = 50
 // How far past the viewport a sharp clip is rendered, tried in order
 // until the clip fits SHARP_PIXEL_CAP at the desired output scale.
 const SHARP_CLIP_MARGINS = [640, 360, 180, 0]
@@ -328,51 +344,143 @@ const mergePdfRects = rects => {
 }
 
 // Normalized (0..1 of the displayed page box) rects for a DOM range.
-// Only rects whose centre lies in pageEl are kept (multi-page ranges).
+// Only rects from text nodes inside this page's .textLayer are kept, so a
+// range spanning pages cannot pick up full-page layer/canvas boxes from
+// elements that happen to sit between its endpoints. Rects whose centre
+// lies outside pageEl are skipped (multi-page ranges), as are huge
+// non-text-shaped rects (>= 95% of the page area).
 const normalizeRectsFromRange = (range, pageEl) => {
     if (!range || !pageEl) return []
     const pr = pageEl.getBoundingClientRect()
     if (!pr.width || !pr.height) return []
+    const textLayer = pageEl.querySelector?.('.textLayer')
+    if (!textLayer) return []
+    const pageArea = pr.width * pr.height
     const out = []
-    for (const rect of range.getClientRects()) {
-        if (!rect.width || !rect.height) continue
-        const cx = rect.left + rect.width / 2
-        const cy = rect.top + rect.height / 2
-        if (cx < pr.left || cx > pr.right || cy < pr.top || cy > pr.bottom) continue
-        out.push({
-            x: clamp01((rect.left - pr.left) / pr.width),
-            y: clamp01((rect.top - pr.top) / pr.height),
-            w: clamp01(rect.width / pr.width),
-            h: clamp01(rect.height / pr.height),
-        })
+    const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT)
+    let node = walker.nextNode()
+    while (node) {
+        const value = node.nodeValue || ''
+        if (value.length) {
+            let intersects = false
+            try { intersects = range.intersectsNode(node) } catch { intersects = false }
+            if (intersects && !node.parentElement?.closest?.('.endOfContent')) {
+                let startOff = 0
+                let endOff = value.length
+                if (range.startContainer === node) {
+                    startOff = Math.max(0, Math.min(value.length, range.startOffset))
+                }
+                if (range.endContainer === node) {
+                    endOff = Math.max(0, Math.min(value.length, range.endOffset))
+                }
+                if (endOff > startOff) {
+                    const sub = document.createRange()
+                    try {
+                        sub.setStart(node, startOff)
+                        sub.setEnd(node, endOff)
+                        for (const rect of sub.getClientRects()) {
+                            if (!rect.width || !rect.height) continue
+                            if (rect.width * rect.height >= pageArea * 0.95) continue
+                            const cx = rect.left + rect.width / 2
+                            const cy = rect.top + rect.height / 2
+                            if (cx < pr.left || cx > pr.right || cy < pr.top || cy > pr.bottom) continue
+                            out.push({
+                                x: clamp01((rect.left - pr.left) / pr.width),
+                                y: clamp01((rect.top - pr.top) / pr.height),
+                                w: clamp01(rect.width / pr.width),
+                                h: clamp01(rect.height / pr.height),
+                            })
+                        }
+                    } catch { /* skip detached/invalid text range */ }
+                }
+            }
+        }
+        node = walker.nextNode()
     }
     return mergePdfRects(out)
 }
 
-// Whitespace-collapsed view of canonical text with an offset map back to
-// canonical offsets (for search and quote re-anchoring).
-const buildNormalizedText = model => {
-    if (model._normalized) return model._normalized
-    const canon = model.text
+// Zero-width characters are invisible for search matching even if a
+// future extractor/heuristic leaves one in canonical text.
+const isZeroWidthNorm = ch =>
+    ch === '\u200B' || ch === '\u200C' || ch === '\u200D'
+    || ch === '\u2060' || ch === '\uFEFF'
+
+const isWordNorm = ch => {
+    const c = ch.charCodeAt(0)
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+        return true
+    }
+    if (c < 0x80) return false
+    return /[\p{L}\p{N}\p{M}]/u.test(ch)
+}
+
+// Collapse whitespace to single spaces, ignore zero-width chars, and
+// treat a word-internal '-' followed by whitespace as a soft line-break
+// hyphenation (so "compres-\nsion" / "compres- sion" normalize to
+// "compression", matching pdftotext word joins). Returns canonical
+// offset maps when withMap is true; starts/ends have one entry per
+// normalized code unit, exactly like the old collapse loop.
+const scanNormalizedText = (input, withMap = false) => {
+    const canon = String(input ?? '')
     let text = ''
-    const starts = []
-    const ends = []
+    const starts = withMap ? [] : null
+    const ends = withMap ? [] : null
     let i = 0
+    let lastWasWord = false
     while (i < canon.length) {
-        if (/\s/.test(canon[i])) {
-            let j = i
-            while (j < canon.length && /\s/.test(canon[j])) j++
-            if (text.length) { text += ' '; starts.push(i); ends.push(j) }
+        const ch = canon[i]
+        if (isZeroWidthNorm(ch)) { i++; continue }
+        if (/\s/.test(ch)) {
+            let j = i + 1
+            while (j < canon.length) {
+                const cj = canon[j]
+                if (isZeroWidthNorm(cj) || /\s/.test(cj)) { j++; continue }
+                break
+            }
+            if (text.length) {
+                text += ' '
+                if (withMap) { starts.push(i); ends.push(j) }
+            }
+            lastWasWord = false
             i = j
             continue
         }
-        text += canon[i]
-        starts.push(i)
-        ends.push(i + 1)
+        if (ch === '-' && lastWasWord) {
+            let j = i + 1
+            while (j < canon.length && isZeroWidthNorm(canon[j])) j++
+            if (j < canon.length && /\s/.test(canon[j])) {
+                // Soft-break hyphen: drop '-' and the following
+                // whitespace run without emitting a separator.
+                while (j < canon.length
+                    && (isZeroWidthNorm(canon[j]) || /\s/.test(canon[j]))) j++
+                i = j
+                continue
+            }
+        }
+        text += ch
+        if (withMap) { starts.push(i); ends.push(i + 1) }
+        lastWasWord = isWordNorm(ch)
         i++
     }
-    if (text.endsWith(' ')) { text = text.slice(0, -1); starts.pop(); ends.pop() }
-    model._normalized = { text, starts, ends, lower: null }
+    if (text.endsWith(' ')) {
+        text = text.slice(0, -1)
+        if (withMap) { starts.pop(); ends.pop() }
+    }
+    return withMap ? { text, starts, ends } : { text }
+}
+
+const normalizeSearchText = value => scanNormalizedText(value, false).text
+
+// Whitespace/soft-break collapsed view of canonical text with an offset
+// map back to canonical offsets (for search and quote re-anchoring).
+const buildNormalizedText = model => {
+    if (model._normalized) return model._normalized
+    const scanned = scanNormalizedText(model.text, true)
+    model._normalized = {
+        text: scanned.text, starts: scanned.starts, ends: scanned.ends,
+        lower: null,
+    }
     return model._normalized
 }
 
@@ -392,42 +500,35 @@ const stableLower = value => {
 const buildNormalizedLower = normalized =>
     normalized.lower || (normalized.lower = stableLower(normalized.text))
 
-// Length of the whitespace-collapsed form of s[0..pos] under
-// buildNormalizedText semantics (a whitespace run emits one space
-// only after some output; runs straddling pos count as emitted).
-// Used to locate a raw substring's boundary inside its normalized
-// form.
-const normalizedBoundaryLength = (s, pos) => {
-    let out = 0
-    let i = 0
-    const end = Math.max(0, Math.min(s.length, pos))
-    while (i < end) {
-        if (/\s/.test(s[i])) {
-            if (out > 0) out++
-            while (i < end && /\s/.test(s[i])) i++
-        } else {
-            out++
-            i++
-        }
-    }
-    return out
-}
-
-// Whitespace-normalized context match: find prefix+text+suffix in the
-// model's normalized index and return the canonical {start,end} of
-// the TEXT portion only, choosing the occurrence closest to `near`.
-// A boundary inside a whitespace run can be off by that run; anchors
-// tolerate it (the range still covers the quote's core).
+// Whitespace/soft-break-normalized context match: find
+// prefix+text+suffix in the model's normalized index and return the
+// canonical {start,end} of the TEXT portion only, choosing the
+// occurrence closest to `near`. Boundaries inside a whitespace/soft
+// break run can be off by that run; anchors tolerate it (the range
+// still covers the quote's core).
 const findNormalizedContextMatch = (model, prefix, text, suffix, nearCanonStart) => {
     const rawNeedle = `${prefix}${text}${suffix}`
-    const normNeedle = rawNeedle.replace(/\s+/g, ' ').trim()
+    const mapped = scanNormalizedText(rawNeedle, true)
+    const normNeedle = mapped.text
     if (!normNeedle || !text) return null
     const normalized = buildNormalizedText(model)
     const { starts, ends } = normalized
     const hay = buildNormalizedLower(normalized)
     const needleLower = stableLower(normNeedle)
-    const normBack = normalizedBoundaryLength(rawNeedle, prefix.length)
-    const normTextEnd = normalizedBoundaryLength(rawNeedle, prefix.length + (text?.length || 0))
+    if (!needleLower) return null
+    // Map rawNeedle's prefix/text boundaries onto the normalized needle
+    // using the same scan that produced it (soft-break hyphens / ignored
+    // zero-width chars change raw lengths).
+    const textStart = prefix.length
+    const textEnd = textStart + (text?.length || 0)
+    let normBack = 0
+    while (normBack < mapped.starts.length && mapped.starts[normBack] < textStart) {
+        normBack++
+    }
+    let normTextEnd = normBack
+    while (normTextEnd < mapped.starts.length && mapped.starts[normTextEnd] < textEnd) {
+        normTextEnd++
+    }
     if (!(normTextEnd > normBack)) return null
     const near = Number.isFinite(nearCanonStart) ? nearCanonStart : 0
     let best = null
@@ -447,7 +548,7 @@ const findNormalizedContextMatch = (model, prefix, text, suffix, nearCanonStart)
 }
 
 const findNormalizedMatch = (model, needle, nearCanonStart) => {
-    const normNeedle = (needle || '').replace(/\s+/g, ' ').trim()
+    const normNeedle = normalizeSearchText(needle || '')
     if (!normNeedle) return null
     const normalized = buildNormalizedText(model)
     const { starts, ends } = normalized
@@ -546,21 +647,37 @@ const pdfiumDisplayRect = (rx0, ry0, rx1, ry1, pageW, pageH, rotation) => {
     }
 }
 
+// Sanitize one PDFium Unicode code point for the canonical text model.
+// PDFium emits U+0002 as the generated hyphen at a line break; map it to
+// a literal '-' so canonical text matches old pdf.js ('compres-\nsion').
+// U+000B/U+000C/U+0001 etc. C0 controls (except tab/newline/CR) are
+// dropped from canonical text; the builders handle CR/LF line breaks
+// before calling this. U+200B and U+FEFF are extraction artifacts and
+// are dropped so canonical text/DOM/search agree.
+const pdfiumModelChar = u => {
+    if (u === 0x02) return '-'
+    if (u === 0 || u === 0x200B || u === 0xFEFF) return null
+    if (u < 0x20 && u !== 0x09 && u !== 0x0A && u !== 0x0D) return null
+    try { return String.fromCodePoint(u) } catch { return null }
+}
+
 // Build the canonical page-text model from PDFium chars.
 //
 // `data` is the client shape { chars: [{u,x0,y0,x1,y1,fs}], pageW,
 // pageH, rotation } with pageW/pageH the UNROTATED page size; a bare
 // chars array is also accepted (fallbackDims then supplies the size).
 //
-// Canonical text: chars in stream order; unicode 13/10 are line breaks
-// (a CRLF pair collapses to one '\n'); unicode 0 (unknown glyph) is
-// skipped. Space chars stay in the stream (at the end of the run they
-// merge into), so canonical offsets and DOM text-node lengths agree
-// exactly. Runs group consecutive chars on one line (cross-axis overlap
-// > 50% of the smaller glyph, or cross centres within fs*0.5) with
-// equal fs (+-0.01) and no break between; a large along-line gap
-// (> 2*fs, e.g. a column jump on the same baseline) also starts a new
-// run so multi-column pages keep separate spans.
+// Canonical text for rotation 0: chars in stream order; unicode 13/10
+// are line breaks (a CRLF pair collapses to one '\n'); unicode 0
+// (unknown glyph) is skipped. Space chars stay in the stream (at the
+// end of the run they merge into), so canonical offsets and DOM
+// text-node lengths agree exactly. Runs group consecutive chars on one
+// line (cross-axis overlap > 50% of the smaller glyph, or cross centres
+// within fs*0.5) with equal fs (+-0.01) and no break between; a large
+// along-line gap (> 2*fs, e.g. a column jump on the same baseline) also
+// starts a new run so multi-column pages keep separate spans.
+// Rotated pages (rotation != 0) use the geometric ordering helper below
+// instead; rotation 0 stays on this original stream-order path.
 //
 // Each run/item keeps the old model shape { str, start, end, hasEOL,
 // transform, width, height, fs, x0,y0,x1,y1 } with x0..y1 in DISPLAY
@@ -569,6 +686,452 @@ const pdfiumDisplayRect = (rx0, ry0, rx1, ry1, pageW, pageH, rotation) => {
 // anchors); transform and the display rect are kept for shape parity.
 // An empty item (str '') represents a break with no run before it, so
 // canonical '\n' count always equals the DOM <br> count.
+const buildRotatedPdfiumTextModel = ({ chars, pageW, pageH, rotation, dispW, dispH }) => {
+    const entries = []
+    let rawIndex = 0
+    for (const ch of chars) {
+        rawIndex++
+        if (!ch) continue
+        let u = typeof ch.u === 'number' ? ch.u
+            : (typeof ch.ch === 'string' && ch.ch ? ch.ch.codePointAt(0) : NaN)
+        if (!Number.isFinite(u)) continue
+        if (u === 13 || u === 10) continue
+        const str = pdfiumModelChar(u)
+        if (str == null) continue
+        const { x0: rx0, y0: ry0, x1: rx1, y1: ry1 } = ch
+        if (!Number.isFinite(rx0) || !Number.isFinite(ry0)
+            || !Number.isFinite(rx1) || !Number.isFinite(ry1)) continue
+        const d = pdfiumDisplayRect(rx0, ry0, rx1, ry1, pageW, pageH, rotation)
+        entries.push({
+            rawIndex, u, str,
+            fs: Number.isFinite(Number(ch.fs)) && Number(ch.fs) > 0 ? Number(ch.fs) : 0,
+            isSpace: /\s/.test(str),
+            d,
+        })
+    }
+    if (!entries.length) {
+        return { text: '', items: [], runs: [], pageW, pageH, dispW, dispH, rotation }
+    }
+
+    // Infer whether local text advances along display Y or display X
+    // from glyph box aspect (quarter-turn rotated text has boxes wider
+    // than tall; upright Latin text is taller than wide in its glyph
+    // boxes because PDFium's box is the loose line-height box).
+    let sumW = 0
+    let sumH = 0
+    for (const e of entries) {
+        if (e.isSpace) continue
+        const w = e.d.x1 - e.d.x0
+        const h = e.d.y1 - e.d.y0
+        if (w > 0 && h > 0) { sumW += w; sumH += h }
+    }
+    let axis
+    if (sumW > sumH * 1.15) axis = 'y'
+    else if (sumH > sumW * 1.15) axis = 'x'
+    else axis = (rotation === 90 || rotation === 270) ? 'y' : 'x'
+
+    // Reading direction sign along that axis: consecutive glyphs from
+    // the raw stream that are close together on the same line advance
+    // in the local text direction; chunk reordering / line jumps are
+    // filtered out by the distance + cross-axis alignment limits.
+    let posWeight = 0
+    let negWeight = 0
+    for (let i = 1; i < entries.length; i++) {
+        const a = entries[i - 1]
+        const b = entries[i]
+        if (a.isSpace || b.isSpace) continue
+        const aw = a.d.x1 - a.d.x0
+        const ah = a.d.y1 - a.d.y0
+        const bw = b.d.x1 - b.d.x0
+        const bh = b.d.y1 - b.d.y0
+        if (!(aw > 0 && ah > 0 && bw > 0 && bh > 0)) continue
+        const acx = (a.d.x0 + a.d.x1) / 2
+        const acy = (a.d.y0 + a.d.y1) / 2
+        const bcx = (b.d.x0 + b.d.x1) / 2
+        const bcy = (b.d.y0 + b.d.y1) / 2
+        let delta
+        if (axis === 'x') {
+            if (Math.abs(bcy - acy) > Math.max(0.7 * Math.max(ah, bh), 2)) continue
+            delta = bcx - acx
+            if (Math.abs(delta) > Math.max(4 * Math.max(ah, bh), 25)) continue
+        } else {
+            if (Math.abs(bcx - acx) > Math.max(0.7 * Math.max(aw, bw), 2)) continue
+            delta = bcy - acy
+            if (Math.abs(delta) > Math.max(4 * Math.max(aw, bw), 25)) continue
+        }
+        if (Math.abs(delta) < 1e-4) continue
+        if (delta > 0) posWeight += Math.abs(delta)
+        else negWeight += Math.abs(delta)
+    }
+    const sign = posWeight >= negWeight ? 1 : -1
+
+    // Logical upright frame: u along the local reading direction,
+    // v down the lines (local +y = rotate rd 90deg clockwise).
+    for (const e of entries) {
+        const d = e.d
+        let u0, u1, v0, v1
+        if (axis === 'x') {
+            if (sign > 0) {
+                u0 = d.x0; u1 = d.x1
+                v0 = d.y0; v1 = d.y1
+            } else {
+                u0 = -d.x1; u1 = -d.x0
+                v0 = -d.y1; v1 = -d.y0
+            }
+        } else if (sign > 0) {
+            u0 = d.y0; u1 = d.y1
+            v0 = -d.x1; v1 = -d.x0
+        } else {
+            u0 = -d.y1; u1 = -d.y0
+            v0 = d.x0; v1 = d.x1
+        }
+        e.u0 = u0; e.u1 = u1; e.uMid = (u0 + u1) / 2
+        e.v0 = v0; e.v1 = v1; e.vMid = (v0 + v1) / 2
+        e.hu = Math.max(0, u1 - u0)
+        e.hv = Math.max(0, v1 - v0)
+    }
+
+    const nonspace = entries.filter(e => !e.isSpace)
+    const heights = nonspace.map(e => e.hv).filter(h => h > 0).sort((a, b) => a - b)
+    const medH = heights.length ? Math.max(1, heights[Math.floor(heights.length / 2)]) : 10
+
+    // Cluster non-space glyphs into visual rows by logical v centre.
+    // Rows span columns initially; the horizontal gap split below
+    // separates left/right column line segments.
+    const sortedV = nonspace.slice().sort((a, b) => (a.vMid - b.vMid) || (a.rawIndex - b.rawIndex))
+    const rows = []
+    for (const e of sortedV) {
+        const row = rows[rows.length - 1]
+        // Use the smaller of the row's / glyph's own box height, capped by
+        // the page median, so tightly stacked small figure labels don't
+        // merge into one row while a tall outlier can't merge body lines.
+        const eh = e.hv > 0 ? e.hv : medH
+        let refH = Math.min(medH, eh)
+        if (row) refH = Math.max(1, Math.min(refH, row.hSum / row.count))
+        const rowTol = Math.max(refH * 0.55, 1.5)
+        // Also keep a glyph on the same visual line when its box overlaps
+        // (>50% of the smaller vertical span) a horizontally nearby glyph
+        // already in the row. This keeps slanted/tightly stacked figure
+        // labels (e.g. the diagonal 'PCB' tag) in one run even when the
+        // row's average vMid is pulled by a body-text line in another
+        // column; non-overlapping stacked labels stay separate.
+        let overlapSameLine = false
+        if (row && Math.abs(e.vMid - row.vMid) > rowTol) {
+            for (const o of row.entries) {
+                const uOverlap = Math.min(e.u1, o.u1) - Math.max(e.u0, o.u0)
+                const minU = Math.max(0.01, Math.min(e.hu, o.hu))
+                if (uOverlap < 0.5 * minU) continue
+                const vOverlap = Math.min(e.v1, o.v1) - Math.max(e.v0, o.v0)
+                const minV = Math.max(0.01, Math.min(e.hv, o.hv))
+                if (vOverlap > 0.5 * minV) { overlapSameLine = true; break }
+            }
+        }
+        if (!row || (Math.abs(e.vMid - row.vMid) > rowTol && !overlapSameLine)) {
+            rows.push({
+                entries: [e], sumV: e.vMid, count: 1, vMid: e.vMid,
+                hSum: Math.max(1, e.hv),
+            })
+        } else {
+            row.entries.push(e)
+            row.sumV += e.vMid
+            row.count++
+            row.vMid = row.sumV / row.count
+            row.hSum += Math.max(1, e.hv)
+        }
+    }
+    const splitGap = Math.max(6, medH * 1.2)
+    const rawSegments = []
+    for (const row of rows) {
+        const es = row.entries.slice().sort((a, b) => (a.u0 - b.u0) || (a.rawIndex - b.rawIndex))
+        let seg = []
+        let maxU = -Infinity
+        for (const e of es) {
+            if (seg.length && e.u0 - maxU > splitGap) {
+                rawSegments.push(seg)
+                seg = []
+                maxU = -Infinity
+            }
+            seg.push(e)
+            if (e.u1 > maxU) maxU = e.u1
+            if (e.u0 > maxU) maxU = e.u0
+        }
+        if (seg.length) rawSegments.push(seg)
+    }
+    const segs = rawSegments.map(es => {
+        let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity
+        for (const e of es) {
+            if (e.u0 < u0) u0 = e.u0
+            if (e.u1 > u1) u1 = e.u1
+            if (e.v0 < v0) v0 = e.v0
+            if (e.v1 > v1) v1 = e.v1
+        }
+        return {
+            entries: es, u0, u1, v0, v1,
+            uMid: (u0 + u1) / 2, vMid: (v0 + v1) / 2,
+        }
+    })
+
+    // Attach EVERY whitespace entry to its nearest line segment by line
+    // distance (v gap first, then u gap) without dropping any: PDFium's
+    // spaces have zero-area box points and can sit slightly off the line
+    // box; a hard distance cutoff loses real spaces between labels on
+    // rotated pages. Per-segment logical ordering is done below.
+    for (const e of entries) {
+        if (!e.isSpace || !segs.length) continue
+        let best = null
+        let bestDv = Infinity
+        let bestDu = Infinity
+        for (const sg of segs) {
+            const dv = e.vMid < sg.v0 ? sg.v0 - e.vMid
+                : (e.vMid > sg.v1 ? e.vMid - sg.v1 : 0)
+            const du = e.u0 < sg.u0 ? sg.u0 - e.u0
+                : (e.u0 > sg.u1 ? e.u0 - sg.u1 : 0)
+            if (!best || dv < bestDv - 1e-9
+                || (Math.abs(dv - bestDv) <= 1e-9 && du < bestDu)) {
+                best = sg
+                bestDv = dv
+                bestDu = du
+            }
+        }
+        if (best) best.entries.push(e)
+    }
+
+    // Recursive XY-cut over line segments in logical coords: prefer a
+    // vertical column gutter, then horizontal whitespace, then fall
+    // back to top-to-bottom/left-to-right. This keeps two-column body
+    // text column-major while still putting full-width headings in
+    // reading order around it.
+    const mergedGaps = (list, loKey, hiKey) => {
+        const ints = list
+            .map(s => [s[loKey], s[hiKey]])
+            .sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]))
+        const merged = []
+        for (const [a, b] of ints) {
+            if (!merged.length || a > merged[merged.length - 1][1] + 1e-6) {
+                merged.push([a, b])
+            } else if (b > merged[merged.length - 1][1]) {
+                merged[merged.length - 1][1] = b
+            }
+        }
+        const gaps = []
+        for (let i = 1; i < merged.length; i++) {
+            const gap = merged[i][0] - merged[i - 1][1]
+            if (gap > 0.01) gaps.push({ gap, cut: (merged[i - 1][1] + merged[i][0]) / 2 })
+        }
+        return gaps
+    }
+    const vCutMin = Math.max(5, medH * 0.9)
+    const hCutMin = Math.max(2, medH * 0.3)
+    const orderSegments = list => {
+        if (list.length <= 1) return list
+        let bestV = null
+        for (const g of mergedGaps(list, 'u0', 'u1')) {
+            if (g.gap >= vCutMin && (!bestV || g.gap > bestV.gap)) bestV = g
+        }
+        if (bestV) {
+            const left = []
+            const right = []
+            for (const sg of list) (sg.uMid < bestV.cut ? left : right).push(sg)
+            if (left.length && right.length) {
+                return [...orderSegments(left), ...orderSegments(right)]
+            }
+        }
+        let bestH = null
+        for (const g of mergedGaps(list, 'v0', 'v1')) {
+            if (g.gap >= hCutMin && (!bestH || g.gap > bestH.gap)) bestH = g
+        }
+        if (bestH) {
+            const top = []
+            const bottom = []
+            for (const sg of list) (sg.vMid < bestH.cut ? top : bottom).push(sg)
+            if (top.length && bottom.length) {
+                return [...orderSegments(top), ...orderSegments(bottom)]
+            }
+        }
+        return list.slice().sort((a, b) => (a.vMid - b.vMid) || (a.uMid - b.uMid))
+    }
+    const orderedSegments = orderSegments(segs)
+
+    // Emit runs per ordered segment. Sort non-space glyphs by logical u0
+    // (tie-break rawIndex) rather than PDFium rawIndex: /Rotate 180 emits
+    // figure/quote labels in reverse/reordered raw indices. Each space is
+    // placed at the gap between its raw-stream glyph neighbours when that
+    // pair is also adjacent in logical u order (preserves exact spaces
+    // when PDFium's point lands inside the next glyph); otherwise it is
+    // placed at the geometric gap position by logical u. For upside-down
+    // /Rotate 180 content, synthetic zero-width fs=1 boundary/no-gap
+    // spaces are dropped and missing word gaps are restored, keeping
+    // words/spaces identical to the unrotated model. Runs split only on
+    // vertical glyph-style changes (super/subscript).
+    const runsBySegment = []
+    for (const sg of orderedSegments) {
+        const glyphs = sg.entries.filter(e => !e.isSpace)
+            .sort((a, b) => (a.u0 - b.u0) || (a.rawIndex - b.rawIndex))
+        const spaces = sg.entries.filter(e => e.isSpace)
+            .sort((a, b) => (a.rawIndex - b.rawIndex))
+        const inserts = Array.from({ length: glyphs.length + 1 }, () => [])
+        const occupied = new Set()
+        // Map a space to the pair of glyphs it sits between in the raw
+        // stream when that pair is also adjacent in logical u order.
+        // That is exact for upright/stream-clean rotated content (and for
+        // PDFium space points that land inside the following glyph box);
+        // fall back to geometric gap position for reordered chunks.
+        const glyphIndexByRaw = new Map(glyphs.map((g, i) => [g.rawIndex, i]))
+        const rawSorted = sg.entries.slice()
+            .sort((a, b) => a.rawIndex - b.rawIndex)
+        const prevGlyph = new Map()
+        const nextGlyph = new Map()
+        let lastGlyph = null
+        for (const e of rawSorted) {
+            if (!e.isSpace) lastGlyph = e
+            else prevGlyph.set(e.rawIndex, lastGlyph)
+        }
+        let nextGlyphRef = null
+        for (let i = rawSorted.length - 1; i >= 0; i--) {
+            const e = rawSorted[i]
+            if (!e.isSpace) nextGlyphRef = e
+            else nextGlyph.set(e.rawIndex, nextGlyphRef)
+        }
+        // PDFium's rotated text extraction synthesizes zero-width fs=1
+        // space entries at line/chunk boundaries (81 extra on yang p0
+        // /Rotate 180); when the page content is upside-down in display
+        // (rotation 180 with inferred reading sign < 0) drop those
+        // synthetic edge/no-gap entries but keep real word-gap spaces.
+        const dropSyntheticSpaces = rotation === 180 && sign < 0
+        for (const sp of spaces) {
+            const spU = sp.u0 + sp.hu / 2
+            let k = -1
+            const pg = prevGlyph.get(sp.rawIndex)
+            const ng = nextGlyph.get(sp.rawIndex)
+            if (pg && ng) {
+                const pi = glyphIndexByRaw.get(pg.rawIndex)
+                const ni = glyphIndexByRaw.get(ng.rawIndex)
+                if (pi != null && ni != null && ni === pi + 1) k = ni
+            } else if (pg) {
+                const pi = glyphIndexByRaw.get(pg.rawIndex)
+                if (pi === glyphs.length - 1) k = glyphs.length
+            } else if (ng) {
+                const ni = glyphIndexByRaw.get(ng.rawIndex)
+                if (ni === 0) k = 0
+            }
+            if (k < 0) {
+                k = 0
+                while (k < glyphs.length && glyphs[k].uMid < spU - 1e-6) k++
+            }
+            if (dropSyntheticSpaces && sp.u === 32 && sp.hu < 1e-6
+                && Math.abs(sp.fs - 1) < 0.1) {
+                const mid = k > 0 && k < glyphs.length
+                const gapW = mid ? glyphs[k].u0 - glyphs[k - 1].u1 : Infinity
+                // A zero-width fs=1 space whose point is wildly outside
+                // the segment (>=5 line heights) is a displaced original
+                // boundary space from PDFium's stream order; keep it.
+                // Edge spaces at/near the glyph box are synthetic chunk
+                // cuts, as are zero-gap spaces inside a word.
+                const edgeDist = mid || !glyphs.length ? 0
+                    : Math.min(Math.abs(spU - glyphs[0].u0),
+                        Math.abs(spU - glyphs[glyphs.length - 1].u1))
+                const keepFarEdge = !mid && glyphs.length > 0
+                    && edgeDist >= medH * 5
+                if (!keepFarEdge && (!mid || gapW < 0.2)) continue
+            }
+            inserts[k].push(sp)
+            occupied.add(k)
+        }
+        // PDFium also drops a few real spaces on rotated pages (e.g.
+        // d→L, comma→Q, .→1 gaps of ~2.2-2.8pt). If a pair of real
+        // glyphs on the same sorted segment has an unspaced word-sized
+        // gap, restore one logical space there. Zero-width characters
+        // (U+200B) are excluded so their decorative gap is untouched.
+        for (let i = 0; i < glyphs.length - 1; i++) {
+            const k = i + 1
+            if (occupied.has(k)) continue
+            const g1 = glyphs[i]
+            const g2 = glyphs[i + 1]
+            if (!(g1.hu > 1e-6) || !(g2.hu > 1e-6)) continue
+            if (g2.u0 - g1.u1 >= 2.0) {
+                inserts[k].push({ isSpace: true, str: ' ', u: 32, rawIndex: -1 })
+                occupied.add(k)
+            }
+        }
+        const rawOrdered = []
+        for (let i = 0; i <= glyphs.length; i++) {
+            for (const sp of inserts[i]) rawOrdered.push(sp)
+            if (i < glyphs.length) rawOrdered.push(glyphs[i])
+        }
+        const segRuns = []
+        let pendingSpaces = ''
+        let cur = null
+        for (const e of rawOrdered) {
+            if (e.isSpace) {
+                if (cur) cur.str += e.str
+                else pendingSpaces += e.str
+                continue
+            }
+            const hv = e.hv
+            const verticalCompatible = cur && cur.hv > 0 && hv > 0
+                && Math.abs(hv - cur.hv) <= Math.max(0.25 * Math.max(hv, cur.hv), 0.5)
+                && Math.abs(e.vMid - cur.vMid) <= Math.max(0.35 * Math.max(hv, cur.hv), 0.8)
+            const refH = Math.max(1, cur ? cur.hv : hv, hv)
+            const gap = cur ? e.u0 - cur.uEnd : 0
+            const chunkJump = cur
+                && (gap < -Math.max(1.5 * refH, 1.5)
+                    || gap > Math.max(4 * refH, 20))
+            if (!cur || !verticalCompatible || chunkJump) {
+                if (cur) segRuns.push(cur)
+                cur = {
+                    str: pendingSpaces + e.str,
+                    fs: e.fs > 0 ? e.fs : 10,
+                    hv, vMid: e.vMid, styleCount: 1,
+                    uStart: e.u0, uEnd: e.u1, rawStart: e.rawIndex,
+                    x0: e.d.x0, y0: e.d.y0, x1: e.d.x1, y1: e.d.y1,
+                }
+                pendingSpaces = ''
+            } else {
+                cur.str += e.str
+                if (e.u1 > cur.uEnd) cur.uEnd = e.u1
+                if (e.d.x0 < cur.x0) cur.x0 = e.d.x0
+                if (e.d.y0 < cur.y0) cur.y0 = e.d.y0
+                if (e.d.x1 > cur.x1) cur.x1 = e.d.x1
+                if (e.d.y1 > cur.y1) cur.y1 = e.d.y1
+                const n = cur.styleCount
+                cur.vMid = (cur.vMid * n + e.vMid) / (n + 1)
+                cur.hv = (cur.hv * n + hv) / (n + 1)
+                cur.styleCount = n + 1
+            }
+        }
+        if (cur) segRuns.push(cur)
+        // Reorder chunks (e.g. /Rotate 180 PDFium chunk order) by their
+        // display/logical u start; raw order is the tie-break.
+        segRuns.sort((a, b) => (a.uStart - b.uStart) || (a.rawStart - b.rawStart))
+        if (segRuns.length) runsBySegment.push(segRuns)
+    }
+
+    // Build canonical text and item offsets in the SAME order as the
+    // runs above; DOM emits one span per item.str and one <br> per
+    // hasEOL item, so offsets/DOM stay 1:1.
+    const items = []
+    let text = ''
+    for (let si = 0; si < runsBySegment.length; si++) {
+        const segRuns = runsBySegment[si]
+        for (let ri = 0; ri < segRuns.length; ri++) {
+            const r = segRuns[ri]
+            if (!r.str) continue
+            const start = text.length
+            text += r.str
+            const hasEOL = ri === segRuns.length - 1 && si < runsBySegment.length - 1
+            if (hasEOL) text += '\n'
+            items.push({
+                str: r.str, start, end: text.length, hasEOL,
+                transform: [r.fs, 0, 0, r.fs, r.x0, dispH - r.y0],
+                width: r.x1 - r.x0, height: r.y1 - r.y0, fs: r.fs,
+                x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1,
+            })
+        }
+    }
+    return { text, items, runs: items, pageW, pageH, dispW, dispH, rotation }
+}
+
+
 const buildPdfiumTextModel = (data, fallbackDims = null) => {
     const chars = Array.isArray(data) ? data : (data?.chars || [])
     let rotation = pdfiumRotationOf(
@@ -593,6 +1156,11 @@ const buildPdfiumTextModel = (data, fallbackDims = null) => {
     const dispW = disp.width
     const dispH = disp.height
     const swapped = rotation === 90 || rotation === 270
+    if (rotation !== 0) {
+        return buildRotatedPdfiumTextModel({
+            chars, pageW, pageH, rotation, dispW, dispH,
+        })
+    }
 
     let text = ''
     const items = []
@@ -632,9 +1200,8 @@ const buildPdfiumTextModel = (data, fallbackDims = null) => {
             continue
         }
         skipNextLF = false
-        if (u === 0) continue
-        let str
-        try { str = String.fromCodePoint(u) } catch { continue }
+        const str = pdfiumModelChar(u)
+        if (str == null) continue
         const { x0: rx0, y0: ry0, x1: rx1, y1: ry1 } = ch
         if (!Number.isFinite(rx0) || !Number.isFinite(ry0)
             || !Number.isFinite(rx1) || !Number.isFinite(ry1)) continue
@@ -766,6 +1333,19 @@ export class PdfPageStack {
     #zoom = 1
     #lastColumnWidth = 0
     #lastDpr = 0
+    #dprQuery = null
+    #dprQueryHandler = null
+    // Held across the frame that delivers scroll events caused by internal
+    // scrollTop writes (#relayout / #restoreScrollAnchor / bottom-pin RO) so
+    // the reader's header auto-hide can ignore them via isRelayouting() /
+    // isRestoringScroll(). Released on the next rAF (after scroll events
+    // fire for writes made in the previous task/frame).
+    #relayoutingCount = 0
+    #restoringScrollCount = 0
+    #relayoutingReleaseRaf = 0
+    #restoringScrollReleaseRaf = 0
+    #reportScrollTimer = 0
+    #renderFailureNotified = false
     #baseWidth = 0
     #gapPx = 22
     #touchAbort = null
@@ -860,11 +1440,103 @@ export class PdfPageStack {
         this.#pinchHoldUntil = Date.now() + 1200
     }
 
+    // True while this surface is writing scrollTop itself (relayout anchor
+    // restore, bottom-pin re-assert, page dims compensation, zoom focal
+    // placement, programmatic goTo). The reader's header auto-hide checks
+    // this (alongside isRelayouting) to ignore scroll events that are not
+    // user intent. Held through the next animation frame so the async
+    // scroll event caused by the write still observes the flag.
+    isRestoringScroll() {
+        return this.#restoringScrollCount > 0 || this.#anchorApplyDepth > 0
+    }
+
+    // True while #relayout is applying a layout change (held through the
+    // next frame for the same scroll-event ordering reason).
+    isRelayouting() {
+        return this.#relayoutingCount > 0
+    }
+
+    #markRestoringScroll() {
+        this.#restoringScrollCount++
+        if (this.#restoringScrollReleaseRaf) return
+        this.#restoringScrollReleaseRaf = requestAnimationFrame(() => {
+            this.#restoringScrollReleaseRaf = 0
+            this.#restoringScrollCount = 0
+        })
+    }
+
+    #markRelayouting() {
+        this.#relayoutingCount++
+        if (this.#relayoutingReleaseRaf) return
+        this.#relayoutingReleaseRaf = requestAnimationFrame(() => {
+            this.#relayoutingReleaseRaf = 0
+            this.#relayoutingCount = 0
+        })
+    }
+
+    #cancelReportScroll() {
+        if (this.#reportScrollTimer) {
+            clearTimeout(this.#reportScrollTimer)
+            this.#reportScrollTimer = 0
+        }
+    }
+
+    #scheduleReportScroll() {
+        this.#cancelReportScroll()
+        this.#reportScrollTimer = setTimeout(() => {
+            this.#reportScrollTimer = 0
+            this.#runScrollSettle()
+        }, 90)
+    }
+
+    // Shared body of the 90ms scroll-settle debounce and the synchronous
+    // flushProgress() handoff used by the reader before close/pagehide.
+    #runScrollSettle({ force = false, progressOnly = false } = {}) {
+        if (this.#destroyed || !this.#pages.length) return
+        if (!force && this.#isProgrammaticScroll) return
+        if (!force && this.#anchorApplyDepth > 0) return
+        // Refresh the frozen anchor at the reader's settled position,
+        // unless a relayout restore is still holding it at the exact
+        // restored scrollTop (mid-animation): then the anchor identity
+        // must not be re-derived from the new layout.
+        const atRestore = this.#anchorFrozen
+            && this.#lastAnchorRestoreTop != null
+            && Math.abs(this.#container.scrollTop
+                - this.#lastAnchorRestoreTop) <= 2
+        if (!atRestore) {
+            this.#anchorFrozen = false
+            this.#captureScrollAnchor({ force: true })
+        }
+        if (!progressOnly) {
+            // Free far canvases promptly after fast scrolls and keep the
+            // sharp overlay covering the visible region at high zoom.
+            // Both are no-ops while a pinch preview is transforming.
+            this.#retainNearViewport()
+            this.#ensureSharpClips()
+        }
+        this.#emitProgressFromScroll()
+    }
+
+    // Reader/app handoff: drain the pending scroll-settle debounce now and
+    // capture/emit the current position synchronously (used before close /
+    // pagehide so persisted progress is never 90ms stale).
+    flushProgress() {
+        if (this.#destroyed || !this.#pages.length) return
+        this.#cancelReportScroll()
+        if (this.#anchorCaptureRaf) {
+            cancelAnimationFrame(this.#anchorCaptureRaf)
+            this.#anchorCaptureRaf = 0
+        }
+        this.#runScrollSettle({ force: true, progressOnly: true })
+    }
+
     async open(startTarget = null) {
         this.#bitmapCache.clear()
         this.#bitmapCachePixels = 0
         this.#layoutDirty = true
         this.#dimsUniform = false
+        this.#renderFailureNotified = false
+        this.#cancelReportScroll()
         const book = this.#view.book
         // A fresh surface always starts at fit-width; a previous book's
         // zoom (or a pinch in flight across a re-open) must not leak in.
@@ -971,7 +1643,11 @@ export class PdfPageStack {
         })
 
         this.#gapPx = this.#measureGap()
-        for (const entry of this.#pages) this.#applyEntrySize(entry)
+        // Read the column width ONCE before styling pages: #applyEntrySize
+        // writes styles, so calling #columnWidth() per page forced a full
+        // style/layout recalc per page (~700-2600ms on a 1,376pp book).
+        const initialWidth = this.#columnWidth()
+        for (const entry of this.#pages) this.#applyEntrySize(entry, initialWidth)
 
         this.#observer = new IntersectionObserver(intersecting => {
             // Nearest pages first: the single PDF.js worker is FIFO, so
@@ -1016,6 +1692,7 @@ export class PdfPageStack {
                 || this.#anchorApplyDepth > 0 || !this.#positioned) return
             const max = this.#maxScrollNow()
             if (Math.abs(this.#container.scrollTop - max) > 0.5) {
+                this.#markRestoringScroll()
                 this.#container.scrollTop = max
                 this.#lastAnchorRestoreTop = this.#container.scrollTop
             }
@@ -1026,32 +1703,10 @@ export class PdfPageStack {
         this.#resizeHandler = () => this.#relayout()
         window.addEventListener('resize', this.#resizeHandler)
 
-        const reportScroll = debounce(() => {
-            if (this.#destroyed || this.#isProgrammaticScroll) return
-            if (this.#anchorApplyDepth > 0) return
-            // Refresh the frozen anchor at the reader's settled position,
-            // unless a relayout restore is still holding it at the exact
-            // restored scrollTop (mid-animation): then the anchor identity
-            // must not be re-derived from the new layout.
-            const atRestore = this.#anchorFrozen
-                && this.#lastAnchorRestoreTop != null
-                && Math.abs(this.#container.scrollTop
-                    - this.#lastAnchorRestoreTop) <= 2
-            if (!atRestore) {
-                this.#anchorFrozen = false
-                this.#captureScrollAnchor({ force: true })
-            }
-            // Free far canvases promptly after fast scrolls and keep the
-            // sharp overlay covering the visible region at high zoom.
-            // Both are no-ops while a pinch preview is transforming.
-            this.#retainNearViewport()
-            this.#ensureSharpClips()
-            this.#emitProgressFromScroll()
-        }, 90)
         this.#scrollHandler = () => {
             if (this.#destroyed) return
             this.#callbacks.onScrollStart?.()
-            reportScroll()
+            this.#scheduleReportScroll()
             // Light capture on the next frame so a resize landing right
             // after a scroll (before the 90ms settle) still has a fresh
             // anchor: page/gap fraction only, no caret/segment reads.
@@ -1078,6 +1733,7 @@ export class PdfPageStack {
 
         this.#bindContainerEvents()
         this.#bindPinchZoom()
+        this.#bindDprWatcher()
 
         // Position at the resume/TOC target before background discovery
         // starts moving placeholders around.
@@ -1160,11 +1816,11 @@ export class PdfPageStack {
 
     // CSS size of a page at the current column width and zoom: strictly
     // per-page (its own aspect), never a stack-wide max-width scale.
-    #cssSizeFor(entry) {
+    #cssSizeFor(entry, widthOverride = null) {
         const dims = entry.dims || entry.estimatedDims || FALLBACK_DIMS
         // #columnWidth() already includes the zoom multiplier. Multiplying
         // by #zoom here would make future pinch zoom scale quadratically.
-        const width = this.#columnWidth()
+        const width = widthOverride != null ? widthOverride : this.#columnWidth()
         const height = width * (dims.height / dims.width)
         return { width, height, dims }
     }
@@ -1178,11 +1834,11 @@ export class PdfPageStack {
         entry.clip = null
     }
 
-    #applyEntrySize(entry) {
+    #applyEntrySize(entry, widthOverride = null) {
         // The page box is about to change size; any sharp clip rendered
         // for the old box would be misaligned until its re-render lands.
         this.#hideSharp(entry)
-        const { width, dims } = this.#cssSizeFor(entry)
+        const { width, dims } = this.#cssSizeFor(entry, widthOverride)
         // Page boxes are CSS aspect-ratio boxes. Rewriting width/height on
         // every page during resize/sidebar animation was the main jank.
         entry.pageEl.style.removeProperty('width')
@@ -1413,6 +2069,7 @@ export class PdfPageStack {
         const afterHeight = this.#cssSizeFor(entry).height
         const delta = afterHeight - beforeHeight
         if (delta && beforeTop + beforeHeight <= scrollTop + 1) {
+            this.#markRestoringScroll()
             container.scrollTop = scrollTop + delta
         }
         return false
@@ -1505,6 +2162,7 @@ export class PdfPageStack {
 
     #relayout() {
         if (this.#destroyed || !this.#column || !this.#pages.length) return
+        this.#markRelayouting()
         // The DOM has already reflowed by the time a ResizeObserver or
         // window resize callback runs, so identity must come from the
         // anchor captured in the previous stable layout — never re-derived
@@ -1612,6 +2270,7 @@ export class PdfPageStack {
                     // not fired yet; normally the RO already re-asserted.
                     const max = this.#maxScrollNow()
                     if (Math.abs(this.#container.scrollTop - max) > 0.5) {
+                        this.#markRestoringScroll()
                         this.#container.scrollTop = max
                         this.#lastAnchorRestoreTop = this.#container.scrollTop
                     }
@@ -1916,6 +2575,7 @@ export class PdfPageStack {
         if (!anchor || this.#destroyed || !this.#pages.length) return
         const container = this.#container
         this.#anchorApplyDepth++
+        this.#markRestoringScroll()
         try {
             const maxScroll = Math.max(0,
                 container.scrollHeight - container.clientHeight)
@@ -1940,6 +2600,7 @@ export class PdfPageStack {
                         && Math.abs(container.scrollTop
                             - this.#lastAnchorRestoreTop) < 2
                         && Math.abs(container.scrollTop - target) < 2) {
+                        this.#markRestoringScroll()
                         container.scrollTop = Math.max(0,
                             container.scrollHeight - container.clientHeight)
                         this.#lastAnchorRestoreTop = container.scrollTop
@@ -1982,22 +2643,28 @@ export class PdfPageStack {
 
     // --- PDFium text/link layer DOM ---
     // One <span> per canonical run, absolutely positioned in % of the
-    // page box with font size `calc(fs * var(--scale-factor) * 1px)`
-    // (the var is set per page in #applyEntrySize, so zoom/relayout
-    // rescales mounted spans with no rebuild). Span text is never
-    // mutated after insertion, and each hasEOL run is followed by a
-    // <br>: domOffsetAt/collectTextSegments count a <br> as the one
-    // canonical '\n' and text-node lengths match run.str lengths, so
-    // selection offsets, search marks and anchors keep working.
-    // Spaces between runs live inside run.str (see the model builder),
-    // so no synthetic space nodes are needed.
+    // page box. Spans use a fixed reference font-size
+    // `calc(100 * var(--scale-factor) * 1px)` (the var is set per page
+    // in #applyEntrySize, so zoom/relayout rescales mounted spans with
+    // no rebuild) and are then transformed on BOTH axes to the run's
+    // display box. The raw FPDFText_GetFontSize is not trusted for CSS
+    // sizing (nominal/unscaled for Form XObject text). Because every
+    // span's reference size and target box scale by the same
+    // --scale-factor, the computed scaleX/scaleY stay valid across
+    // zoom without rebuilding the DOM. Span text is never mutated after
+    // insertion, and each hasEOL run is followed by a <br>:
+    // domOffsetAt/collectTextSegments count a <br> as the one canonical
+    // '\n' and text-node lengths match run.str lengths, so selection
+    // offsets, search marks and anchors keep working. Spaces between
+    // runs live inside run.str (see the model builder), so no synthetic
+    // space nodes are needed.
     #buildTextDom(entry, model) {
         const layer = entry.textLayerEl
         if (!layer || !model) return
         layer.replaceChildren()
         const { dispW, dispH, rotation } = model
         const pct = v => `${Math.max(0, Math.min(100, (Number.isFinite(v) ? v : 0) * 100))}%`
-        const runSpans = [] // { span, runW } for the advance correction below
+        const runSpans = [] // { span, boxW, boxH, rotate } for the box-fit pass below
         for (const item of model.items || []) {
             if (item.str) {
                 const span = document.createElement('span')
@@ -2008,32 +2675,27 @@ export class PdfPageStack {
                 // in pdfiumDisplayRect).
                 let left = item.x0
                 let top = item.y0
-                let transform = ''
-                if (rotation === 90) { left = item.x1; transform = 'rotate(90deg)' }
-                else if (rotation === 180) { left = item.x1; top = item.y1; transform = 'rotate(180deg)' }
-                else if (rotation === 270) { top = item.y1; transform = 'rotate(-90deg)' }
-                span.style.position = 'absolute'
+                let rotate = ''
+                if (rotation === 90) { left = item.x1; rotate = 'rotate(90deg)' }
+                else if (rotation === 180) { left = item.x1; top = item.y1; rotate = 'rotate(180deg)' }
+                else if (rotation === 270) { top = item.y1; rotate = 'rotate(-90deg)' }
+                // Static presentation lives in the .pdf-text-run rule
+                // (src/reader.css): position/z-index/whiteSpace/lineHeight/
+                // color/cursor/fontSize/transform-origin. Only the two
+                // per-run position values are inline, so the browser does
+                // not re-parse a dozen style properties per span.
                 span.style.left = pct(dispW > 0 ? left / dispW : 0)
                 span.style.top = pct(dispH > 0 ? top / dispH : 0)
-                span.style.whiteSpace = 'pre'
-                span.style.lineHeight = '1'
-                span.style.color = 'transparent'
-                span.style.cursor = 'text'
-                const fs = item.fs > 0 ? item.fs : 10
-                span.style.fontSize = `calc(${fs} * var(--scale-factor, 1) * 1px)`
-                if (transform) {
-                    span.style.transform = transform
-                    span.style.transformOrigin = '0 0'
-                }
                 span.textContent = item.str
                 layer.append(span)
-                // Display-space advance of this run (along its line):
-                // horizontal runs span x, 90/270 runs span y. Used for
-                // the scaleX correction after all spans are laid out.
+                // Display-space box of this run (x/y sizes in display
+                // points, y from top). The second pass scales the span's
+                // measured local text box onto this box on both axes.
                 runSpans.push({
                     span,
-                    runW: rotation === 90 || rotation === 270
-                        ? item.y1 - item.y0 : item.x1 - item.x0,
+                    boxW: item.x1 - item.x0,
+                    boxH: item.y1 - item.y0,
+                    rotate,
                 })
             }
             if (item.hasEOL) {
@@ -2043,60 +2705,100 @@ export class PdfPageStack {
                 layer.append(br)
             }
         }
-        // Advance-width compensation: the browser's font advances are
-        // not the PDF glyph advances, so an unscaled span's text drifts
-        // from the painted glyphs along the run (selection/search rects
-        // follow the DOM, not the canvas). Measure each span's layout
-        // width (offsetWidth ignores transforms) and stretch it by
-        // (runW in display points converted to CSS px) / measured with
-        // transform-origin 0 0; for rotated runs the rotate() comes
-        // FIRST in the list, so scaleX still applies along the text's
-        // own axis before rotation. Measured in a second pass so
-        // appends don't thrash layout per span. (runW is in points:
-        // the pt->CSS-px factor is the page's CSS width per display
-        // point, i.e. the same --scale-factor #applyEntrySize set.)
+        // Box-fit pass: measure each span's layout box at the fixed
+        // reference font size (offsetWidth/offsetHeight ignore transforms)
+        // and scale BOTH axes so the transformed span matches the run's
+        // PDFium display box exactly. For horizontal runs (0/180) the
+        // local text advance is display X and local height is display Y;
+        // for quarter-turn runs (90/270) the local advance maps to
+        // display Y and local height to display X. rotate() comes FIRST
+        // in the transform list, so scaleX/scaleY apply along the text's
+        // own axes before rotation. Reads and writes are BATCHED (all
+        // offsetWidth/Height reads first, then all transform writes):
+        // interleaving them forces one full style/layout flush per span,
+        // which is the dominant cost of a dense page's text layer on a
+        // slow CPU. The target box uses the same CSS px per display point
+        // as --scale-factor (#applyEntrySize), so the scale ratios remain
+        // valid when zoom/relayout updates --scale-factor and rescales
+        // every mounted span.
         const cssPerPt = dispW > 0
             ? (entry.pageEl.clientWidth || layer.clientWidth || 0) / dispW : 0
-        for (const { span, runW } of runSpans) {
-            const measured = span.offsetWidth
-            if (!(measured > 0) || !(runW > 0) || !(cssPerPt > 0)) continue
-            // Clamp: a garbage box/measurement must not stretch text
-            // into nonsense; drift within the clamp still beats none.
-            const scaleX = Math.max(0.25, Math.min(4, (runW * cssPerPt) / measured))
-            if (!Number.isFinite(scaleX) || scaleX <= 0) continue
-            const rotate = span.style.transform
-            span.style.transform = (rotate ? `${rotate} ` : '') + `scaleX(${scaleX})`
-            span.style.transformOrigin = '0 0'
+        if (cssPerPt > 0) {
+            const n = runSpans.length
+            const measured = new Float32Array(n * 2)
+            for (let i = 0; i < n; i++) {
+                const span = runSpans[i].span
+                measured[i * 2] = span.offsetWidth
+                measured[i * 2 + 1] = span.offsetHeight
+            }
+            const quarterTurn = rotation === 90 || rotation === 270
+            for (let i = 0; i < n; i++) {
+                const { span, boxW, boxH, rotate } = runSpans[i]
+                const measuredW = measured[i * 2]
+                const measuredH = measured[i * 2 + 1]
+                if (!(measuredW > 0) || !(measuredH > 0)) continue
+                const cssW = Math.max(0, boxW) * cssPerPt
+                const cssH = Math.max(0, boxH) * cssPerPt
+                // Local X extent (text advance) maps to display Y for
+                // 90/270; local Y extent (line height/glyph box) maps to
+                // display X.
+                const targetLocalW = quarterTurn ? cssH : cssW
+                const targetLocalH = quarterTurn ? cssW : cssH
+                let scaleX = targetLocalW / measuredW
+                let scaleY = targetLocalH / measuredH
+                if (!Number.isFinite(scaleX) || !Number.isFinite(scaleY)) continue
+                // Sanity net only: legitimate CTM-scaled figure labels can
+                // be ~100x smaller/larger than the reference font, and
+                // tiny zero-box spaces clamp near zero rather than huge.
+                scaleX = Math.max(PDFIUM_TEXT_SCALE_MIN,
+                    Math.min(PDFIUM_TEXT_SCALE_MAX, scaleX))
+                scaleY = Math.max(PDFIUM_TEXT_SCALE_MIN,
+                    Math.min(PDFIUM_TEXT_SCALE_MAX, scaleY))
+                span.style.transform = rotate
+                    ? `${rotate} scaleX(${scaleX}) scaleY(${scaleY})`
+                    : `scaleX(${scaleX}) scaleY(${scaleY})`
+            }
         }
         // Mirror the old fix-up: a trailing endOfContent lets selection
         // extend to the bottom of the text layer. The dom helpers skip
         // it; expanding it to the full layer while selecting (the old
-        // stylesheet did this via .selecting) is done inline here.
+        // stylesheet did this via .selecting) is done inline here. It
+        // must stay inert to hit-testing/selection (pointer-events:none,
+        // user-select:none, z-index:0) because spans are z-index:1 and
+        // the box covers them while expanded; otherwise it intercepts
+        // the drag/mouseup and collapses every mouse selection.
         const endOfContent = document.createElement('div')
         endOfContent.className = 'endOfContent'
+        endOfContent.setAttribute('aria-hidden', 'true')
         endOfContent.style.position = 'absolute'
         endOfContent.style.left = '0'
         endOfContent.style.right = '0'
         endOfContent.style.top = '100%'
         endOfContent.style.height = '1px'
+        endOfContent.style.zIndex = '0'
+        endOfContent.style.pointerEvents = 'none'
+        endOfContent.style.userSelect = 'none'
+        endOfContent.style.webkitUserSelect = 'none'
         layer.append(endOfContent)
         // Links must not swallow the drag that starts a selection
         // (the old stylesheet disabled annotation sections while
         // .textLayer.selecting). The link rects carry inline
         // pointer-events:auto, which a parent `none` does not
-        // override, so toggle the children themselves.
+        // override, so toggle the children themselves. Cleanup also
+        // listens on window + pointercancel: releasing a drag outside
+        // the layer or a touch scroll taking over (pointercancel) must
+        // not leave links disabled / the layer stuck in selecting.
         const setLinksPointerEvents = value => {
             const linkLayer = entry.linkLayerEl
             if (!linkLayer) return
             for (const el of linkLayer.children) el.style.pointerEvents = value
         }
-        layer.onpointerdown = () => {
-            layer.classList.add('selecting')
-            endOfContent.style.top = '0'
-            endOfContent.style.height = '100%'
-            setLinksPointerEvents('none')
-        }
-        layer.onpointerup = () => {
+        let selectionGesture = false
+        const resetSelectionGesture = () => {
+            if (!selectionGesture) return
+            selectionGesture = false
+            window.removeEventListener('pointerup', resetSelectionGesture, true)
+            window.removeEventListener('pointercancel', resetSelectionGesture, true)
             layer.classList.remove('selecting')
             endOfContent.style.top = '100%'
             endOfContent.style.height = '1px'
@@ -2106,6 +2808,24 @@ export class PdfPageStack {
             // its rect children re-enable hits.
             if (entry.linkLayerEl) entry.linkLayerEl.style.pointerEvents = 'none'
         }
+        layer.onpointerdown = e => {
+            if (e.button !== 0) return
+            if (selectionGesture) resetSelectionGesture()
+            selectionGesture = true
+            window.addEventListener('pointerup', resetSelectionGesture, true)
+            window.addEventListener('pointercancel', resetSelectionGesture, true)
+            layer.classList.add('selecting')
+            endOfContent.style.top = '0'
+            endOfContent.style.height = '100%'
+            setLinksPointerEvents('none')
+        }
+        layer.onpointerup = resetSelectionGesture
+        layer.onpointercancel = resetSelectionGesture
+        // Let #unloadPage/destroy remove any active window gesture
+        // listeners (pointerdown can be followed by page unload/destroy
+        // before pointerup/pointercancel ever arrives).
+        entry.releaseSelectionGesture?.()
+        entry.releaseSelectionGesture = resetSelectionGesture
     }
 
     // Link rect divs over the page (% positioned, like highlights).
@@ -2418,8 +3138,24 @@ export class PdfPageStack {
                     ? Math.min(desiredOutput, Math.sqrt(BASE_FALLBACK_CAP / fullArea))
                     : fullOutput
                 entry.clipCapable = clipCapable
-                const renderW = Math.ceil(cssW * outputScale)
-                const renderH = Math.ceil(cssH * outputScale)
+                let renderW = Math.ceil(cssW * outputScale)
+                let renderH = Math.ceil(cssH * outputScale)
+                // Fit inside the canvas max edge (absurd MediaBoxes such
+                // as 1000x2,000,000pt produce 129600px-tall bitmaps that
+                // OffscreenCanvas/transferToImageBitmap silently drop ->
+                // blank page). Keep aspect; the bitmap is stretched by CSS
+                // and the sharp overlay still renders its clip at 1:1.
+                if (renderW > RENDER_MAX_EDGE || renderH > RENDER_MAX_EDGE) {
+                    if (renderH >= renderW) {
+                        const k = RENDER_MAX_EDGE / renderH
+                        renderH = RENDER_MAX_EDGE
+                        renderW = Math.max(1, Math.round(renderW * k))
+                    } else {
+                        const k = RENDER_MAX_EDGE / renderW
+                        renderW = RENDER_MAX_EDGE
+                        renderH = Math.max(1, Math.round(renderH * k))
+                    }
+                }
 
                 // Scroll-back fast path: a detached bitmap+layers snapshot
                 // at exactly this size is cheaper than any re-render.
@@ -2597,7 +3333,7 @@ export class PdfPageStack {
                 return entry
             } catch (err) {
                 if (!stale()) {
-                    console.warn(`PDF render failed for page ${entry.index + 1}`, err)
+                    this.#notifyRenderFailure(entry, err)
                 }
                 return entry
             } finally {
@@ -2850,6 +3586,7 @@ export class PdfPageStack {
         const stale = () => this.#destroyed
             || entry.clipToken !== clipToken || entry.token !== tokenAtStart
         const canvas = entry.sharpCanvas
+        let painted = false
         entry.clipRendering = (async () => {
             try {
                 const clipW = Math.max(1, Math.ceil(clip.w * clip.outScale))
@@ -2888,15 +3625,21 @@ export class PdfPageStack {
                 canvas.getContext('2d').drawImage(scratch, 0, 0)
                 entry.clip = clip
                 canvas.style.visibility = 'visible'
+                painted = true
                 return clip
             } catch (err) {
                 if (!stale()) {
                     const tag = `${err?.code ?? ''} ${err?.name ?? ''} ${err?.message ?? ''}`
-                    if (/too.?large|pixel|full.?render|24_?000_?000/i.test(tag)) {
-                        // Typed full-render cap refusal: base-only for
-                        // this page from here on (recomputed on the
-                        // next full render).
-                        entry.clipCapable = false
+                    if (/too.?large|dimension|edge|pixel|full.?render|24_?000_?000|16_?384/i.test(tag)) {
+                        // Typed cap refusal (e.g. an all-white region made
+                        // the worker fall back to a full-page crop that
+                        // exceeds the area cap, or the canvas edge cap).
+                        // Keep clipCapable: this clip is skipped for now
+                        // and the next scroll settle recomputes a fresh
+                        // viewport clip; permanently disabling sharp here
+                        // left high-zoom pages blurry after visiting any
+                        // blank region.
+                        entry.clip = null
                         this.#hideSharp(entry)
                     } else {
                         console.warn(`PDF sharp render failed for page ${entry.index + 1}`, err)
@@ -2908,6 +3651,13 @@ export class PdfPageStack {
                     entry.clipRendering = null
                     entry.clipTask = null
                 }
+                // Revalidate coverage after a successful paint: if the
+                // viewport moved while this clip was in flight, the scroll
+                // settle that ran during the render skipped this entry
+                // (clipRendering was busy), so schedule another sweep now.
+                // Stable viewport -> ensureSharpClipsNow sees the clip
+                // covers it and does nothing.
+                if (painted && !this.#destroyed) this.#ensureSharpClips()
             }
         })()
         return entry.clipRendering
@@ -3007,6 +3757,7 @@ export class PdfPageStack {
         // The scratch canvas is freed here (never stashed): sizing it
         // back up is cheap, retaining a full-size buffer per unloaded
         // entry across a 1,376pp book is not.
+        entry.releaseSelectionGesture?.()
         this.#cancelSharpIdle(entry)
         this.#cancelZoomIdle(entry)
         this.#freeScratch(entry)
@@ -3359,6 +4110,7 @@ export class PdfPageStack {
         // verbatim (see #emitProgressFromScroll), so subtracting even a
         // few px would drift the resume position on every open cycle.
         const top = this.#entryTop(entry) + Math.max(0, offsetPx || 0)
+        this.#markRestoringScroll()
         this.#container.scrollTo({
             top: Math.max(0, top),
             behavior: smooth ? 'smooth' : 'auto',
@@ -3629,6 +4381,75 @@ export class PdfPageStack {
         // NOTE: no keydown forwarding to ReaderController here (its
         // document listener already receives page events); the handler
         // above only observes scroll-direction keys for the bottom pin.
+    }
+
+    // DPR-only changes (dragging the window between a 1x and HiDPI monitor)
+    // fire no window resize and no column ResizeObserver notification;
+    // listen to the resolution media query and re-run the relayout path so
+    // the mounted canvases re-render at the new devicePixelRatio. Re-bound
+    // on every change because the query string embeds the DPR value.
+    #bindDprWatcher() {
+        this.#unbindDprWatcher()
+        if (typeof window === 'undefined'
+            || typeof window.matchMedia !== 'function') return
+        const dpr = devicePixelRatio || 1
+        const query = window.matchMedia(`(resolution: ${dpr}dppx)`)
+        const onDprChange = () => {
+            this.#bindDprWatcher()
+            if (this.#destroyed) return
+            this.#relayout()
+        }
+        this.#dprQuery = query
+        this.#dprQueryHandler = onDprChange
+        try {
+            if (typeof query.addEventListener === 'function') {
+                query.addEventListener('change', onDprChange)
+            } else if (typeof query.addListener === 'function') {
+                query.addListener(onDprChange)
+            }
+        } catch { /* unsupported MediaQueryList events */ }
+    }
+
+    #unbindDprWatcher() {
+        const query = this.#dprQuery
+        const handler = this.#dprQueryHandler
+        this.#dprQuery = null
+        this.#dprQueryHandler = null
+        if (!query || !handler) return
+        try {
+            if (typeof query.removeEventListener === 'function') {
+                query.removeEventListener('change', handler)
+            } else if (typeof query.removeListener === 'function') {
+                query.removeListener(handler)
+            }
+        } catch { /* already detached */ }
+    }
+
+    // Surface render failures once as a user-visible toast plus console
+    // warning instead of leaving a silent blank page.
+    #notifyRenderFailure(entry, err) {
+        console.warn(`PDF render failed for page ${entry?.index != null
+            ? entry.index + 1 : '?'}`, err)
+        if (this.#renderFailureNotified) return
+        this.#renderFailureNotified = true
+        const message = 'Could not render a PDF page at this size'
+        try {
+            if (typeof globalThis.folioApp?.toast === 'function') {
+                globalThis.folioApp.toast(message)
+                return
+            }
+            const container = document.getElementById('toast-container')
+            if (!container) return
+            const el = document.createElement('div')
+            el.className = 'toast'
+            el.textContent = message
+            container.append(el)
+            requestAnimationFrame(() => el.classList.add('show'))
+            setTimeout(() => {
+                el.classList.remove('show')
+                setTimeout(() => el.remove(), 260)
+            }, 2600)
+        } catch { /* best-effort UI notice */ }
     }
 
     #bindPinchZoom() {
@@ -4115,6 +4936,7 @@ export class PdfPageStack {
                 // fx clamps here instead of staying under the fingers.
                 // Vertical focal (fy) is preserved in that range; fx is
                 // preserved whenever the zoomed page overflows the stage.
+                this.#markRestoringScroll()
                 container.scrollTop = Math.max(0, top)
                 container.scrollLeft = Math.max(0, left)
             }
@@ -4434,7 +5256,7 @@ export class PdfPageStack {
     // call (or an aborted AbortSignal) cancels the previous scan.
     async searchText(query, options = {}) {
         const { limit = AI_SEARCH_LIMIT, signal = null } = options || {}
-        const q = String(query || '').replace(/\s+/g, ' ').trim()
+        const q = normalizeSearchText(query || '')
         const total = this.#pages.length
         if (!q || !total || this.#destroyed || signal?.aborted) return []
         const token = ++this.#aiSearchToken
@@ -4530,13 +5352,24 @@ export class PdfPageStack {
         }
         const text = seg.text || ''
         if (text) {
+            const near = Number.isFinite(start) ? start : 0
             const needles = []
             if (seg.prefix && seg.suffix) needles.push([seg.prefix + text + seg.suffix, seg.prefix.length])
             if (seg.prefix) needles.push([seg.prefix + text, seg.prefix.length])
             if (seg.suffix) needles.push([text + seg.suffix, 0])
             for (const [needle, back] of needles) {
-                const idx = canon.indexOf(needle)
-                if (idx >= 0) return { start: idx + back, end: idx + back + text.length }
+                if (!needle) continue
+                let bestForNeedle = null
+                let idx = canon.indexOf(needle)
+                while (idx >= 0) {
+                    const candStart = idx + back
+                    if (!bestForNeedle
+                        || Math.abs(candStart - near) < Math.abs(bestForNeedle.start - near)) {
+                        bestForNeedle = { start: candStart, end: candStart + text.length }
+                    }
+                    idx = canon.indexOf(needle, idx + 1)
+                }
+                if (bestForNeedle) return bestForNeedle
             }
             // Normalized context needles: same widening order, matched
             // through the whitespace-collapsed index (tolerates line-
@@ -4556,7 +5389,7 @@ export class PdfPageStack {
             let best = null
             let idx = canon.indexOf(text)
             while (idx >= 0) {
-                if (!best || Math.abs(idx - start) < Math.abs(best.start - start)) {
+                if (!best || Math.abs(idx - near) < Math.abs(best.start - near)) {
                     best = { start: idx, end: idx + text.length }
                 }
                 idx = canon.indexOf(text, idx + 1)
@@ -4821,6 +5654,7 @@ export class PdfPageStack {
         const centre = pageLeft + (rect.x + rect.w / 2) * pageRect.width
         const maxLeft = Math.max(0, container.scrollWidth - container.clientWidth)
         const target = centre - container.clientWidth / 2
+        this.#markRestoringScroll()
         container.scrollLeft = Math.max(0, Math.min(maxLeft, target))
     }
 
@@ -4969,7 +5803,8 @@ export class PdfPageStack {
 
     // ---- PDF search ----
     // Same yield shapes ReaderController's EPUB path consumes:
-    // {progress} | {index,label,subitems:[{pdfHit,excerpt}]} | 'done'.
+    // {progress} | {index,label,subitems:[{pdfHit,excerpt}]}
+    // | {progress:1, summary:{shown,truncated}} | 'done'.
     // Pages are fetched with bounded look-ahead (4) and yielded in order.
     async *search(query) {
         const token = ++this.#searchToken
@@ -4978,13 +5813,14 @@ export class PdfPageStack {
             entry.searchLayer?.querySelectorAll('.pdf-search-mark')
                 .forEach(el => el.remove())
         }
-        const q = (query || '').replace(/\s+/g, ' ').trim()
+        const q = normalizeSearchText(query || '')
         const total = this.#pages.length
         if (!q || !total || this.#destroyed) { yield 'done'; return }
         // stableLower (not toLowerCase) keeps query indexes aligned
         // with the cached stableLower haystack (see buildNormalizedLower).
         const qLower = stableLower(q)
         let totalHits = 0
+        let truncated = false
         const WINDOW = 4
         const inflight = new Map()
         const fetchPage = i => {
@@ -5036,6 +5872,12 @@ export class PdfPageStack {
                     }
                     idx = hay.indexOf(qLower, idx + 1)
                 }
+                // A cap stopped collection while another match remains
+                // on this page: the shown total is a lower bound.
+                if (idx >= 0 && (hits.length >= SEARCH_MAX_HITS_PER_PAGE
+                    || totalHits + hits.length >= SEARCH_MAX_HITS_TOTAL)) {
+                    truncated = true
+                }
                 if (hits.length) {
                     totalHits += hits.length
                     this.#searchMatchesByPage.set(i, hits)
@@ -5049,9 +5891,12 @@ export class PdfPageStack {
                 }
             }
             yield { progress: (i + 1) / total }
-            // Hit caps reached: stop collecting (and fetching) here;
-            // the loop exit still yields 'done' below.
-            if (totalHits >= SEARCH_MAX_HITS_TOTAL) break
+            // Hit caps reached: stop collecting/fetching here. If unseen
+            // pages remain, the shown count is a lower bound (2000+).
+            if (totalHits >= SEARCH_MAX_HITS_TOTAL) {
+                if (i + 1 < total) truncated = true
+                break
+            }
             // Macrotask yield every 8 pages: the generator's own yields
             // only hand control to the consumer, but a 1,376-page scan
             // of awaited worker round-trips would otherwise starve
@@ -5060,7 +5905,10 @@ export class PdfPageStack {
                 await new Promise(resolve => setTimeout(resolve, 0))
             }
         }
-        if (!this.#destroyed && token === this.#searchToken) yield 'done'
+        if (!this.#destroyed && token === this.#searchToken) {
+            yield { progress: 1, summary: { shown: totalHits, truncated } }
+            yield 'done'
+        }
     }
 
     clearSearch() {
@@ -5079,39 +5927,55 @@ export class PdfPageStack {
 
     #emitProgressFromScroll() {
         if (!this.#pages.length || this.#destroyed) return
-        const scrollTop = this.#container.scrollTop
+        const container = this.#container
+        const scrollTop = container.scrollTop
         const probeY = scrollTop + 100
 
         this.#ensureLayout()
-        const active = this.#entryAtY(probeY) || this.#pages[0]
-        const activeTop = this.#layoutTops[active.index]
+        const probeEntry = this.#entryAtY(probeY) || this.#pages[0]
+        // Locator uses the page at the STAGE TOP (matching restore math:
+        // entryTop + y * height). The 100px probe is kept only for the
+        // progress fraction, so a boundary can report the previous page
+        // for the locator while progress is already creeping forward.
+        // +0.5 aligns with the reader's DOM rect tolerance at page tops.
+        const locEntry = this.#entryAtY(scrollTop + 0.5) || this.#pages[0]
         const total = Math.max(1, this.#layoutTotal - this.#layoutPadTop)
-        const before = Math.max(0, activeTop - this.#layoutPadTop)
-        const activeHeight = Math.max(1, this.#layoutHeights[active.index])
-        // Progress/fraction use the reading probe (100px below the stage
-        // top); the resume locator uses the page fraction at the stage top
-        // so #resolveTarget's `pageTop + y * height` restores exactly what
-        // was saved instead of drifting by the probe offset.
-        const probeFrac = Math.max(0, Math.min(1, (probeY - activeTop) / activeHeight))
-        const locFrac = Math.max(0, Math.min(1, (scrollTop - activeTop) / activeHeight))
-        const fraction = (before + probeFrac * activeHeight) / total
+        const probeTop = this.#layoutTops[probeEntry.index]
+        const probeBefore = Math.max(0, probeTop - this.#layoutPadTop)
+        const probeHeight = Math.max(1, this.#layoutHeights[probeEntry.index])
+        const probeFrac = Math.max(0, Math.min(1,
+            (probeY - probeTop) / probeHeight))
+        let fraction = (probeBefore + probeFrac * probeHeight) / total
+        const maxScroll = Math.max(0,
+            container.scrollHeight - container.clientHeight)
+        // At (or within 1px of) the bottom the bar is exactly 100%.
+        if (maxScroll <= 0 || scrollTop >= maxScroll - 1) fraction = 1
+        fraction = Math.max(0, Math.min(1, fraction))
 
-        this.#currentBookIndex = active.index
+        const locTop = this.#layoutTops[locEntry.index]
+        const locHeight = Math.max(1, this.#layoutHeights[locEntry.index])
+        // In a gap after a page (or in the top padding) the fraction
+        // clamps to the nearest page edge, matching the reader's DOM
+        // state: gap after page N -> page N at y = 1.
+        const locFrac = Math.max(0, Math.min(1,
+            (scrollTop - locTop) / locHeight))
 
-        // Page-level CFI (fake spine index), refined by the text under
-        // the probe line when PDF.js has rendered it, so resume and
-        // bookmarks keep intra-page precision like the iframe path did.
+        this.#currentBookIndex = locEntry.index
+
+        // Page-level CFI (fake spine index), refined by text at the stage
+        // top when the locator page has rendered, so resume and bookmarks
+        // keep intra-page precision like the iframe path did.
         let cfi = null
-        try { cfi = this.#view.getCFI(active.index) } catch { /* ignore */ }
+        try { cfi = this.#view.getCFI(locEntry.index) } catch { /* ignore */ }
         let caretRange = null
         try {
             const containerRect = this.#container.getBoundingClientRect()
             const x = containerRect.left + containerRect.width / 2
-            const y = containerRect.top + 100
+            const y = containerRect.top + 1
             const range = document.caretRangeFromPoint?.(x, y)
-            if (range && this.#pageEntryForNode(range.startContainer) === active) {
+            if (range && this.#pageEntryForNode(range.startContainer) === locEntry) {
                 caretRange = range
-                const exact = this.#view.getCFI(active.index, range)
+                const exact = this.#view.getCFI(locEntry.index, range)
                 if (exact) cfi = exact
             }
         } catch { /* fall back to the page CFI */ }
@@ -5119,23 +5983,23 @@ export class PdfPageStack {
 
         // Page-based locator: the PDF resume/bookmark source of truth.
         // textOffset is included only when the canonical model for the
-        // active page is already cached (never fetched on scroll).
+        // locator page is already cached (never fetched on scroll).
         let pdfLocation = null
         try {
             let textOffset
-            let model = this.#textModels.get(active.index)
+            let model = this.#textModels.get(locEntry.index)
             if (model) {
                 // Touch-on-hit (map ops only, never a fetch): keep the
                 // active page most-recently-used for scroll refinement.
-                this.#textModels.delete(active.index)
-                this.#textModels.set(active.index, model)
+                this.#textModels.delete(locEntry.index)
+                this.#textModels.set(locEntry.index, model)
             }
             if (caretRange && model) {
-                const off = domOffsetAt(active.textLayerEl, caretRange.startContainer, caretRange.startOffset)
+                const off = domOffsetAt(locEntry.textLayerEl, caretRange.startContainer, caretRange.startOffset)
                 if (off != null) textOffset = off
             }
             pdfLocation = {
-                v: 1, kind: 'pdf', page: active.index,
+                v: 1, kind: 'pdf', page: locEntry.index,
                 y: Math.round(locFrac * 1e6) / 1e6,
                 ...(textOffset != null ? { textOffset } : {}),
             }
@@ -5145,25 +6009,35 @@ export class PdfPageStack {
         let tocItem = null
         let pageItem = null
         try {
-            const progress = this.#view.getProgressOf?.(active.index) || {}
+            const progress = this.#view.getProgressOf?.(probeEntry.index) || {}
             tocItem = progress.tocItem
             pageItem = progress.pageItem
         } catch { /* no outline progress available */ }
 
         this.#callbacks.onRelocate?.({
-            fraction: Math.max(0, Math.min(1, fraction)),
+            fraction,
             tocItem,
             pageItem,
             cfi,
             pdfLocation,
-            index: active.index,
-            sectionPos: active.index,
+            index: locEntry.index,
+            sectionPos: locEntry.index,
             sectionCount: this.#pages.length,
         })
     }
 
     destroy() {
         this.#destroyed = true
+        this.#unbindDprWatcher()
+        this.#cancelReportScroll()
+        if (this.#relayoutingReleaseRaf) {
+            cancelAnimationFrame(this.#relayoutingReleaseRaf)
+            this.#relayoutingReleaseRaf = 0
+        }
+        if (this.#restoringScrollReleaseRaf) {
+            cancelAnimationFrame(this.#restoringScrollReleaseRaf)
+            this.#restoringScrollReleaseRaf = 0
+        }
         for (const index of [...this.#bitmapCache.keys()]) this.#dropBitmap(index)
         const pinch = this.#pinch
         this.#pinch = null
@@ -5249,6 +6123,8 @@ export class PdfPageStack {
             this.#clickHandler = null
         }
         for (const entry of this.#pages) {
+            entry.releaseSelectionGesture?.()
+            entry.releaseSelectionGesture = null
             entry.token++
             entry.clipToken++
             // PDFium calls are not cancelable; the token bumps above

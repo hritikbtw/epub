@@ -25,6 +25,10 @@ class FolioApp {
     #readerPromise = null
     #readerCSSPromise = null
     #openingPromise = null
+    // Monotonic generation guarding the async open path. Bumped by every
+    // openBookRecord() and by showLibrary(); a pending open whose generation
+    // no longer matches must not unhide the reader or overwrite the next open.
+    #openGen = 0
 
     constructor() {
         this.settings = loadSettings()
@@ -326,7 +330,28 @@ class FolioApp {
         }
     }
 
+    // Best-effort liveness probe for a live foliate book object. PDF adapters
+    // reject once invalidated by a later makePDF attempt or destroy(); EPUB
+    // adapters have no cheap probe and are assumed alive.
+    async #isLiveBook(book) {
+        if (!book) return false
+        if (book.isDead === true || book.destroyed === true) return false
+        if (typeof book.isAlive === 'function') {
+            try { return (await book.isAlive()) !== false } catch { return false }
+        }
+        if (book.isPDF && typeof book.resolveHref === 'function') {
+            try {
+                await book.resolveHref('#__folio_alive_probe__')
+                return true
+            } catch {
+                return false
+            }
+        }
+        return true
+    }
+
     async importFiles(files, openFirst = false) {
+        const importGen = this.#openGen
         let firstRecord = null
         // The import-time book for firstRecord, kept alive only when it
         // will be opened immediately below; every other extracted book
@@ -346,6 +371,12 @@ class FolioApp {
                     if (!firstRecord) firstRecord = existing
                     continue
                 }
+                // makePDF() invalidates previously live PDF adapters (the
+                // PDFium worker holds one document), including a closed book
+                // kept in ReaderController's session cache. Drop that cache
+                // before extracting a PDF so a later reopen builds a fresh
+                // adapter.
+                if (/\.pdf$/i.test(file.name || '')) this.reader?.invalidateCachedBook?.()
                 const meta = await this.#extractMetadata(file)
                 pendingBook = meta.book
                 const record = {
@@ -379,7 +410,20 @@ class FolioApp {
                 }
             } catch (err) {
                 console.error(`Failed to import ${file.name}:`, err)
-                this.toast(`Unsupported or unreadable file: ${file.name}`)
+                const message = String(err?.message ?? '')
+                if (err?.code === 'password' || /password-protected/i.test(message)) {
+                    this.toast('This PDF is password-protected')
+                } else if (err?.code === 'empty-pdf' || /has no pages/i.test(message)) {
+                    this.toast('This PDF has no pages')
+                } else {
+                    this.toast(`Unsupported or unreadable file: ${file.name}`)
+                }
+                // A failed PDF open still invalidates the cached adapter.
+                if (/\.pdf$/i.test(file.name || '')
+                    || err?.code === 'password' || err?.code === 'empty-pdf'
+                    || /PDF book is closed/i.test(message)) {
+                    this.reader?.invalidateCachedBook?.()
+                }
             } finally {
                 if (pendingBook) {
                     try { pendingBook.destroy?.() } catch { /* already destroyed */ }
@@ -401,8 +445,25 @@ class FolioApp {
         }
 
         if (willOpen) {
-            const book = firstBook
+            let book = firstBook
             firstBook = null
+            if (importGen !== this.#openGen) {
+                // A close landed while files were being parsed; do not
+                // reopen the reader after showLibrary().
+                if (book) {
+                    try { book.destroy?.() } catch { /* already dead */ }
+                }
+                return
+            }
+            // A multi-file import parses every file; the PDFium worker holds
+            // only one document, so extracting the second PDF invalidates the
+            // threaded book from the first. Validate before handing it to the
+            // reader and fall back to a fresh getBook()+makeBook() instead of
+            // opening a dead adapter ('PDF book is closed').
+            if (book && !(await this.#isLiveBook(book))) {
+                try { book.destroy?.() } catch { /* already dead */ }
+                book = null
+            }
             // A duplicate-import firstRecord may be meta-only (no file
             // blob); reader.open needs record.file when no live book
             // was supplied, so load the merged record in that case.
@@ -432,7 +493,12 @@ class FolioApp {
     }
 
     async openBookById(id) {
+        // Capture the generation before the IndexedDB await so a close
+        // (showLibrary) landing while getBook() is pending cancels this
+        // request instead of starting a fresh open after close.
+        const gen = this.#openGen
         const record = await getBook(id)
+        if (gen !== this.#openGen) return
         if (!record) {
             this.toast('Book not found')
             return
@@ -453,7 +519,8 @@ class FolioApp {
             }
             return this.#openingPromise
         }
-        const pending = this.#doOpenBookRecord(record, book)
+        const gen = ++this.#openGen
+        const pending = this.#doOpenBookRecord(record, book, gen)
         this.#openingPromise = pending
         const clear = () => {
             if (this.#openingPromise === pending) this.#openingPromise = null
@@ -462,7 +529,7 @@ class FolioApp {
         return pending
     }
 
-    async #doOpenBookRecord(record, book = null) {
+    async #doOpenBookRecord(record, book = null, gen = this.#openGen) {
         const libraryView = document.getElementById('library-view')
         // Block library interaction while the (first) open loads;
         // cleared in finally on both success and error paths.
@@ -479,12 +546,24 @@ class FolioApp {
             // stylesheet may briefly paint unstyled rather than hang
             // the open (the link still applies when/if it arrives).
             const [reader] = await Promise.all([this.#ensureReader(), this.#loadReaderCSS()])
+            if (gen !== this.#openGen) {
+                if (book) {
+                    try { book.destroy?.() } catch { /* already destroyed */ }
+                }
+                return
+            }
             // Re-check existence after the load await: the book may
             // have been deleted mid-open, and opening it now would
             // resurrect/re-cache a removed record.
             if (record?.id) {
                 const fetchMeta = dbModule.getBookMeta ?? getBook
                 if (!await fetchMeta(record.id)) {
+                    if (gen !== this.#openGen) {
+                        if (book) {
+                            try { book.destroy?.() } catch { /* already destroyed */ }
+                        }
+                        return
+                    }
                     if (book) {
                         try { book.destroy?.() } catch { /* already destroyed */ }
                     }
@@ -493,11 +572,25 @@ class FolioApp {
                     return
                 }
             }
+            if (gen !== this.#openGen) {
+                if (book) {
+                    try { book.destroy?.() } catch { /* already destroyed */ }
+                }
+                return
+            }
             document.getElementById('library-view').hidden = true
             document.getElementById('reader-view').hidden = false
             handedOff = true
             await reader.open(record, book)
         } catch (err) {
+            // A stale open must not tear down the library or close a newer
+            // open that superseded it.
+            if (gen !== this.#openGen) {
+                if (!handedOff && book) {
+                    try { book.destroy?.() } catch { /* already destroyed */ }
+                }
+                return
+            }
             if (!handedOff && book) {
                 try { book.destroy?.() } catch { /* already destroyed */ }
             }
@@ -505,12 +598,22 @@ class FolioApp {
             this.toast('Could not render this book')
             await this.showLibrary()
         } finally {
-            libraryView?.removeAttribute('aria-busy')
-            libraryView?.removeAttribute('inert')
+            if (gen === this.#openGen) {
+                libraryView?.removeAttribute('aria-busy')
+                libraryView?.removeAttribute('inert')
+            }
         }
     }
 
     async showLibrary() {
+        // Cancel any in-flight open and detach its pending-promise guard so
+        // close-then-open races are serialized by generation instead of the
+        // next open being swallowed by the stale promise.
+        this.#openGen++
+        this.#openingPromise = null
+        const libraryView = document.getElementById('library-view')
+        libraryView?.removeAttribute('aria-busy')
+        libraryView?.removeAttribute('inert')
         try {
             this.reader?.close()
         } catch (err) {

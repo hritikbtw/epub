@@ -546,10 +546,22 @@ async function handleOpen(bytes) {
 // Caps: crop mode fullW*fullH, region mode outW*outH (bitmap);
 // a region-mode crop fallback re-checks fullW*fullH before alloc.
 const RENDER_MAX_PIXELS = 24_000_000
+// Single-edge cap for canvas/bitmap allocations: OffscreenCanvas above
+// this can fail or return blank instead of throwing (e.g. a 129600px tall
+// bitmap for an absurd MediaBox). Callers fit inside the edge cap.
+const RENDER_MAX_EDGE = 16_384
 
 function renderTooLarge(w, h) {
   const err = new Error(`render area ${w}x${h} exceeds ${RENDER_MAX_PIXELS} pixels`)
   err.code = 'render-too-large'
+  return err
+}
+
+function renderEdgeTooLarge(w, h) {
+  const err = new RangeError(
+    `render edge ${w}x${h} exceeds ${RENDER_MAX_EDGE} pixels`)
+  err.code = 'render-too-large'
+  err.edge = true
   return err
 }
 
@@ -655,10 +667,16 @@ function handleRender(index, outW, outH, offsetX, offsetY, fullW, fullH, region)
   const useRegion = !!region && typeof region === 'object'
   const regX = useRegion ? Math.round(region.x || 0) | 0 : offsetX
   const regY = useRegion ? Math.round(region.y || 0) | 0 : offsetY
+  if (outW > RENDER_MAX_EDGE || outH > RENDER_MAX_EDGE) {
+    throw renderEdgeTooLarge(outW, outH)
+  }
   if (useRegion) {
     if (outW * outH > RENDER_MAX_PIXELS) throw renderTooLarge(outW, outH)
-  } else if (fullW * fullH > RENDER_MAX_PIXELS) {
-    throw renderTooLarge(fullW, fullH)
+  } else {
+    if (fullW > RENDER_MAX_EDGE || fullH > RENDER_MAX_EDGE) {
+      throw renderEdgeTooLarge(fullW, fullH)
+    }
+    if (fullW * fullH > RENDER_MAX_PIXELS) throw renderTooLarge(fullW, fullH)
   }
   if (useRegion) { offsetX = regX; offsetY = regY } // crop fallback window
   return withLoadedPage(index, page => {
@@ -668,6 +686,9 @@ function handleRender(index, outW, outH, offsetX, offsetY, fullW, fullH, region)
     if (useRegion && rotation === 0) {
       const fast = tryRegionMatrix(page, outW, outH, fullW, fullH, regX, regY)
       if (fast) return fast
+    }
+    if (fullW > RENDER_MAX_EDGE || fullH > RENDER_MAX_EDGE) {
+      throw renderEdgeTooLarge(fullW, fullH)
     }
     if (fullW * fullH > RENDER_MAX_PIXELS) throw renderTooLarge(fullW, fullH)
     // Fork rendering uses an EXTERNALLY malloc'd pixel buffer via
@@ -692,7 +713,11 @@ function handleRender(index, outW, outH, offsetX, offsetY, fullW, fullH, region)
       // applied in the copy loop below. Passing a negative
       // start_x/start_y to FPDF_RenderPageBitmap renders BLANK in
       // this fork (verified), so offsets never go through the API.
-      M.FPDF_RenderPageBitmap(bmp, page, 0, 0, fullW, fullH, rotation, RENDER_FLAGS)
+      // The fork applies the page's own /Rotate inside
+      // FPDF_RenderPageBitmap (FPDF_GetPageWidthF/HeightF already
+      // return display dims, see dimsOf): pass 0 for the extra
+      // rotation, or /Rotate 90/180/270 gets applied twice.
+      M.FPDF_RenderPageBitmap(bmp, page, 0, 0, fullW, fullH, 0, RENDER_FLAGS)
       const { bitmap } = copyCropBitmap(pix, fullW, fullH, offsetX, offsetY, outW, outH)
       return { bitmap, width: outW, height: outH }
     } finally {

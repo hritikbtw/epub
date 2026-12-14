@@ -520,11 +520,41 @@ foliate-view::part(foot) {
     width: 100%;
     height: 100%;
 }
+/* PDF page chrome is not selectable: only the text geometry layer is.
+   Without this, dragging a selection past the page edge lands the caret
+   on `.pdf-page`/stage and flips the selection backwards over page
+   chrome instead of extending to the end of the text. */
+.continuous-stage.is-pdf,
+.pdf-page {
+    user-select: none;
+    -webkit-user-select: none;
+}
+.pdf-page .textLayer,
+.pdf-page .pdf-text-run {
+    user-select: text;
+    -webkit-user-select: text;
+}
 /* Sharp visible-region overlay over the capped base canvas (see
    PdfPageStack). Positioned/sized inline by the stack. */
 .pdf-page canvas.pdf-canvas-sharp {
     position: absolute;
     pointer-events: none;
+}
+/* Selection highlight over the PDFium text geometry layer. Spans are
+   intentionally transparent geometry over the painted canvas, so the
+   browser's default opaque ::selection (which also repaints selected
+   text in white with the fallback font) would hide/misregister the
+   canvas glyphs. Keep the text transparent and use a translucent
+   system-like highlight so the painted glyphs stay visible through
+   the selection box. */
+.pdf-page .textLayer ::selection {
+    background: rgba(62, 129, 214, 0.26);
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+}
+.pdf-page .textLayer br::selection,
+.pdf-page .textLayer .endOfContent::selection {
+    background: transparent;
 }
 /* Live zoom readout + reset. Fixed within the stage (which has no
    transformed ancestor during a pinch preview) so it stays put while
@@ -568,6 +598,16 @@ foliate-view::part(foot) {
     width: 100%;
     height: 100%;
     pointer-events: none;
+}
+/* Text runs sit at z-index 1 (above the inert endOfContent helper); the
+   link layer/hit rects must sit above the text spans so elementFromPoint
+   and clicks reach PDF link annotations instead of transparent spans. */
+.pdf-page .pdf-link-layer {
+    z-index: 2;
+}
+.pdf-page .pdf-link {
+    z-index: 2;
+    pointer-events: auto;
 }
 /* PDF.js appends offscreen canvases while measuring text layers; in the
    main document they must never become visible layout boxes. */
@@ -1480,4 +1520,19 @@ foliate-view::part(foot) {
     .continuous-stage { padding: 18px 16px 80px; }
     .continuous-stage.is-pdf { padding: 10px 10px 64px; }
     .continuous-stage.is-pdf .pdf-page-section { margin-bottom: 14px; }
+}
+
+/* PDF text geometry runs: static presentation lives here so the DOM
+   builder only sets left/top (and the fitted transform) per run. */
+.pdf-page .pdf-text-run {
+    position: absolute;
+    /* Above the inert endOfContent helper (z-index 0) so pointer
+       hit-testing over glyphs always lands on the run. */
+    z-index: 1;
+    white-space: pre;
+    line-height: 1;
+    color: transparent;
+    cursor: text;
+    font-size: calc(100 * var(--scale-factor, 1) * 1px);
+    transform-origin: 0 0;
 }

@@ -32,6 +32,7 @@
 //   rotation stays quarter-turns 0-3.)
 
 const RENDER_MAX_PIXELS = 24_000_000 // worker enforces the same cap
+const RENDER_MAX_EDGE = 16_384 // worker enforces the same edge cap
 
 let sharedWorker = null
 let nextId = 1
@@ -216,8 +217,18 @@ export class PdfiumBook {
       err.code = 'render-too-large'
       return err
     }
+    const edgeTooLarge = (a, b) => {
+      const err = new RangeError(`render edge ${a}x${b} exceeds ${RENDER_MAX_EDGE} pixels`)
+      err.code = 'render-too-large'
+      err.edge = true
+      return err
+    }
     // Region mode allocates only the clip-sized bitmap on the fast
     // path; its crop fallback re-checks fullW*fullH in the worker.
+    if (w > RENDER_MAX_EDGE || h > RENDER_MAX_EDGE) throw edgeTooLarge(w, h)
+    if (!useRegion && (fw > RENDER_MAX_EDGE || fh > RENDER_MAX_EDGE)) {
+      throw edgeTooLarge(fw, fh)
+    }
     if (useRegion ? w * h > RENDER_MAX_PIXELS : fw * fh > RENDER_MAX_PIXELS) {
       throw tooLarge(useRegion ? w : fw, useRegion ? h : fh)
     }

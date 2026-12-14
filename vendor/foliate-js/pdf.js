@@ -11,8 +11,10 @@
 //   `load()`/`createDocument()` path: PDF pages are not HTML documents.
 // - `rendition: {layout: 'pre-paginated', spread: 'none'}` so foliate
 //   uses the fixed-layout renderer and never a two-page spread.
-// - `resolveHref` never rejects: unresolvable targets fall back to
-//   `{index: 0}` (foliate/reader callers rely on a numeric index).
+// - `resolveHref` never rejects for an open book: unresolvable targets
+//   fall back to `{index: 0}` (foliate/reader callers rely on a numeric
+//   index). A dead/closed book rejects every method with
+//   `PDF book is closed`.
 // - `splitTOCHref` returns the tuple `[index, fragment]` (NOT an
 //   `{index, frag}` object): vendor/foliate-js/progress.js
 //   TOCProgress.init destructures `const [id, fragment] = splitHref(href)`,
@@ -29,6 +31,19 @@
 //   resolve to null, except best-effort integer page numbers.
 
 import { PdfiumBook } from '../../src/pdfium-client.js'
+
+// Adapter instances that can still reach the singleton PDFium document.
+// The client worker holds one document at a time, and a failed open
+// closes it before failing; invalidating previously built adapters on
+// every makePDF failure marks them dead so cached/reused references
+// reject with 'PDF book is closed' instead of touching a dead worker doc.
+const liveBooks = new Set()
+const invalidateLiveBooks = () => {
+    for (const state of liveBooks) {
+        try { state.markDestroyed() } catch { /* already dead */ }
+    }
+    liveBooks.clear()
+}
 
 // PdfiumBook TOC items are `{label, href, ...}` with nesting under
 // `subitems` (foliate/reader convention); tolerate `children`/`items`
@@ -96,18 +111,30 @@ const legacyDestTopPt = async (dest, getDims) => {
 }
 
 export const makePDF = async file => {
+    // The singleton worker has one document: any new open attempt (even
+    // one that fails) supersedes every previously built adapter. Mark
+    // them dead before touching the worker so cached/reused references
+    // reject with 'PDF book is closed' instead of reaching a closed doc.
+    invalidateLiveBooks()
     let pdfium
     try {
         pdfium = await PdfiumBook.open(file)
     } catch (e) {
+        // The failed open already made the worker close its previous
+        // document; mark every earlier adapter dead so a cached/reused
+        // book cannot silently revive against an empty worker.
+        invalidateLiveBooks()
         // The fixed client API has no password parameter, so encrypted
         // files surface as open failures; name the cause clearly
         // instead of leaking a raw WASM/engine error to the library UI.
         if (e?.code === 'password'
-            || /password|encrypt/i.test(`${e?.name ?? ''} ${e?.message ?? ''}`))
-            throw new Error(
+            || /password|encrypt/i.test(`${e?.name ?? ''} ${e?.message ?? ''}`)) {
+            const err = new Error(
                 'Password-protected PDF: this file is encrypted and needs a password to open',
                 { cause: e })
+            err.code = 'password'
+            throw err
+        }
         throw e
     }
 
@@ -117,25 +144,43 @@ export const makePDF = async file => {
     // meaningless, so fail loudly (and release the singleton worker
     // document) instead of building a silently broken 0-page book.
     if (!Number.isInteger(pageCount) || pageCount < 0) {
+        invalidateLiveBooks()
         try { await pdfium.destroy() } catch { /* already closed */ }
         throw new Error(
             `PdfiumBook.open returned no page count (got ${pageCount})`)
     }
+    if (pageCount === 0) {
+        invalidateLiveBooks()
+        try { await pdfium.destroy() } catch { /* already closed */ }
+        const err = new Error('This PDF has no pages')
+        err.code = 'empty-pdf'
+        throw err
+    }
 
-    // Set by destroy() below. Once closed, engine-backed paths fail
-    // per-item (callers catch: TOCProgress's bounded mapper, the
-    // stack's dims fallback) instead of touching the freed engine.
-    // Pure-parse destination resolution (new {page,top} hrefs,
-    // integer dests) does not consult this flag and keeps working
-    // after close, which deferred TOCProgress init relies on.
+    // Set by markDestroyed()/destroy() below. Once closed, every public
+    // adapter method fails loudly with 'PDF book is closed' instead of
+    // touching the freed singleton engine (or surfacing raw worker
+    // errors like 'no document open in pdfium worker').
     let destroyed = false
+    let registration = null
     const closedError = () => new Error('PDF book is closed')
+    const assertAlive = () => {
+        if (destroyed) throw closedError()
+    }
 
     // Page geometry, cached: getPageDims returns DISPLAY dims at
     // scale 1 (swapped when rotation is 90/270), matching the old
     // pdf.js `page.getViewport({scale: 1})` semantics PdfPageStack
     // was written against. `userUnit` is 1 from the PDFium client.
     const dimsCache = new Map()
+    const markDestroyed = () => {
+        destroyed = true
+        dimsCache.clear()
+        if (registration) {
+            liveBooks.delete(registration)
+            registration = null
+        }
+    }
     const getPageDims = index => {
         if (destroyed) return Promise.reject(closedError())
         if (!dimsCache.has(index)) {
@@ -170,6 +215,7 @@ export const makePDF = async file => {
     // the original array for legacy dests so the pre-rewrite stack's
     // destTopPoints() keeps working on them).
     const resolveDestination = async destInput => {
+        assertAlive()
         let parsed = destInput
         if (typeof parsed === 'string') {
             if (!parsed.trim()) return null
@@ -216,84 +262,122 @@ export const makePDF = async file => {
         }
     }
 
-    const meta = pdfium.metadata ?? {}
-    const book = {
-        isPDF: true,
-        pageCount,
-        metadata: {
-            title: meta.title,
-            author: meta.author,
-            contributor: meta.contributor,
-            description: meta.description,
-            language: languageString(meta.language),
-            publisher: meta.publisher,
-            subject: meta.subject,
-            identifier: meta.identifier,
-            source: meta.source,
-            rights: meta.rights,
-        },
-        toc: pdfium.toc?.length ? pdfium.toc.map(makeTOCItem) : [],
-        // Geometry stubs only (see header invariant).
-        sections: Array.from({ length: pageCount }).map((_, i) => ({
-            id: i,
-            size: 1000,
-        })),
-        // PDFs are read one page at a time; `spread: 'none'` also keeps
-        // the paginated fallback from silently becoming a two-page spread.
-        rendition: { layout: 'pre-paginated', spread: 'none' },
-        isExternal: uri => /^\w+:/i.test(uri),
-        getPageDims,
-        resolveDestination,
-        // Alias under the name the PdfPageStack-facing API specifies;
-        // same function, same superset return shape as above.
-        resolveDestObject: resolveDestination,
-        resolveHref: async href => {
-            const resolved = await resolveDestination(href)
-            return resolved ? { index: resolved.index } : { index: 0 }
-        },
-        // Tuple `[index, fragment]` — see header invariant (progress.js
-        // destructures the return value; an `{index, frag}` object
-        // would silently resolve every TOC entry to id `undefined`).
-        splitTOCHref: async href => {
-            const resolved = await resolveDestination(href)
-            return resolved ? [resolved.index, null] : [0, null]
-        },
-        getTOCFragment: doc => doc.documentElement,
-        // Library/reader covers still need a bitmap of page 1 at
-        // scale 1 (612px wide for letter pages), as a plain PNG blob.
-        getCover: async () => {
-            if (destroyed || !pageCount) return null
-            const dims = await getPageDims(0)
-            const canvas = document.createElement('canvas')
-            canvas.width = Math.ceil(dims.width)
-            canvas.height = Math.ceil(dims.height)
-            await pdfium.renderPage(0, canvas,
-                { outW: canvas.width, outH: canvas.height })
-            return new Promise(resolve => canvas.toBlob(resolve, 'image/png'))
-        },
-        // Idempotent: only the first call releases the engine;
-        // later calls (double close, deferred cleanup) are no-ops.
-        destroy: () => {
-            if (destroyed) return Promise.resolve()
-            destroyed = true
-            dimsCache.clear()
-            return pdfium.destroy()
-        },
+    try {
+        const meta = pdfium.metadata ?? {}
+        const book = {
+            isPDF: true,
+            pageCount,
+            metadata: {
+                title: meta.title,
+                author: meta.author,
+                contributor: meta.contributor,
+                description: meta.description,
+                language: languageString(meta.language),
+                publisher: meta.publisher,
+                subject: meta.subject,
+                identifier: meta.identifier,
+                source: meta.source,
+                rights: meta.rights,
+            },
+            toc: pdfium.toc?.length ? pdfium.toc.map(makeTOCItem) : [],
+            // Geometry stubs only (see header invariant).
+            sections: Array.from({ length: pageCount }).map((_, i) => ({
+                id: i,
+                size: 1000,
+            })),
+            // PDFs are read one page at a time; `spread: 'none'` also keeps
+            // the paginated fallback from silently becoming a two-page spread.
+            rendition: { layout: 'pre-paginated', spread: 'none' },
+            isExternal: uri => {
+                assertAlive()
+                return /^\w+:/i.test(uri)
+            },
+            getPageDims,
+            resolveDestination,
+            // Alias under the name the PdfPageStack-facing API specifies;
+            // same function, same superset return shape as above.
+            resolveDestObject: resolveDestination,
+            resolveHref: async href => {
+                const resolved = await resolveDestination(href)
+                return resolved ? { index: resolved.index } : { index: 0 }
+            },
+            // Tuple `[index, fragment]` — see header invariant (progress.js
+            // destructures the return value; an `{index, frag}` object
+            // would silently resolve every TOC entry to id `undefined`).
+            splitTOCHref: async href => {
+                const resolved = await resolveDestination(href)
+                return resolved ? [resolved.index, null] : [0, null]
+            },
+            getTOCFragment: doc => {
+                assertAlive()
+                return doc.documentElement
+            },
+            // Library/reader covers still need a bitmap of page 1 at
+            // scale 1 (612px wide for letter pages), as a plain PNG blob.
+            getCover: async () => {
+                assertAlive()
+                if (!pageCount) return null
+                const dims = await getPageDims(0)
+                const canvas = document.createElement('canvas')
+                canvas.width = Math.ceil(dims.width)
+                canvas.height = Math.ceil(dims.height)
+                await pdfium.renderPage(0, canvas,
+                    { outW: canvas.width, outH: canvas.height })
+                return new Promise(resolve => canvas.toBlob(resolve, 'image/png'))
+            },
+            // Every method rejects after close, and destroy() always
+            // delegates to the client idempotently (PdfiumBook.destroy is
+            // itself idempotent).
+            destroy: () => {
+                markDestroyed()
+                try {
+                    return Promise.resolve(pdfium.destroy?.()).catch(() => {})
+                } catch {
+                    return Promise.resolve()
+                }
+            },
 
-        // ---- PdfPageStack-facing API (delegates to PdfiumBook) ----
-        // The PdfiumBook instance itself, for any engine-level needs
-        // the stack still has to reach directly.
-        pdfium,
-        // Draw page `i` into `canvas` (already sized by the caller to
-        // outW/outH; offsetX/offsetY in output px shift the page so
-        // only the clip region lands in the canvas).
-        renderPageToCanvas: (i, canvas, opts) =>
-            pdfium.renderPage(i, canvas, opts ?? {}),
-        // `{chars, pageW, pageH, rotation}` in PDF user space.
-        getTextContentData: i => pdfium.getText(i),
-        getText: i => pdfium.getText(i),
-        getLinks: i => pdfium.getLinks(i),
-        getAnnotations: i => pdfium.getAnnotations(i),
+            // ---- PdfPageStack-facing API (delegates to PdfiumBook) ----
+            // The PdfiumBook instance itself, for any engine-level needs
+            // the stack still has to reach directly.
+            pdfium,
+            // Draw page `i` into `canvas` (already sized by the caller to
+            // outW/outH; offsetX/offsetY in output px shift the page so
+            // only the clip region lands in the canvas).
+            renderPageToCanvas: async (i, canvas, opts) => {
+                assertAlive()
+                return pdfium.renderPage(i, canvas, opts ?? {})
+            },
+            // Compatibility alias for callers that probe `book.renderPage`.
+            renderPage: async (i, canvas, opts) => {
+                assertAlive()
+                return pdfium.renderPage(i, canvas, opts ?? {})
+            },
+            // `{chars, pageW, pageH, rotation}` in PDF user space.
+            getTextContentData: async i => {
+                assertAlive()
+                return pdfium.getText(i)
+            },
+            getText: async i => {
+                assertAlive()
+                return pdfium.getText(i)
+            },
+            getLinks: async i => {
+                assertAlive()
+                return pdfium.getLinks(i)
+            },
+            getAnnotations: async i => {
+                assertAlive()
+                return pdfium.getAnnotations(i)
+            },
+        }
+        registration = { markDestroyed }
+        liveBooks.add(registration)
+        return book
+    } catch (err) {
+        invalidateLiveBooks()
+        markDestroyed()
+        try { await pdfium.destroy() } catch { /* already closed */ }
+        throw err
     }
-    return book
 }
