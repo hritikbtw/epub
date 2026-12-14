@@ -31,10 +31,10 @@ export { isPdfLocator, pdfLocatorPage }
 // upscaled and visibly soft. The visible region is therefore re-rendered
 // into a sharp overlay canvas (#renderSharpClip) on top of the capped
 // base canvas whenever the full page does not fit the cap at the device
-// pixel ratio. The PDFium client renders the full-size page bitmap
-// and crops the clip region (fullW/fullH contract, 24Mpx cap);
-// clips are gated to unrotated pages whose full-size bitmap fits
-// that cap — everything else keeps the capped base rendering.
+// pixel ratio. Sharp clips use the client's opt-in region mode
+// (worker renders only the clip region; transparent crop fallback,
+// typed render-too-large handled in #renderSharpClip); clips are
+// gated to unrotated pages — everything else keeps the capped base.
 //
 // Height stabilization: page 1's dimensions seed every placeholder. The
 // remaining dimensions are discovered in the background with bounded
@@ -85,11 +85,6 @@ const PINCH_DEAD_BAND = 8
 const PINCH_PREVIEW_MARGIN = 320
 // Full-page canvas backing-store cap (the original Phase 1 limit).
 const PIXEL_CAP = 16_777_216
-// Worker full-size bitmap cap for sharp clips: the client renders
-// the FULL page at fullW x fullH and crops the clip region, refusing
-// (typed error) beyond 24Mpx. Past this the page keeps its capped
-// base only — never attempt the full-size render.
-const FULL_RENDER_MAX_PIXELS = 24_000_000
 // When a full page does not fit PIXEL_CAP at the device pixel ratio,
 // the base canvas is rendered under a smaller cap and the visible
 // region gets a sharp overlay capped here instead, bounding the extra
@@ -717,8 +712,9 @@ export class PdfPageStack {
     #view
     #settings
     #callbacks
-    // [{ index, sectionEl, pageEl, canvas, sharpCanvas, clip, clipCapable,
-    //    clipToken, clipTask, clipRendering, textLayerEl, linkLayerEl,
+    // [{ index, sectionEl, pageEl, canvas, sharpCanvas, scratchCanvas,
+    //    clip, clipCapable, clipToken, clipTask, clipRendering,
+    //    textLayerEl, linkLayerEl, zoomIdleHandle, zoomIdleKind,
     //    overlayer, renderTask, dims, rendered, rendering, token,
     //    canvasPainted, sharpIdleHandle, sharpIdleKind, textLayerDone,
     //    linkLayerDone, canvasReadyPromise, lastScale }]
@@ -943,6 +939,9 @@ export class PdfPageStack {
                 pageEl,
                 canvas: null,
                 sharpCanvas: null,
+                scratchCanvas: null,
+                zoomIdleHandle: null,
+                zoomIdleKind: null,
                 clip: null,
                 clipCapable: false,
                 clipToken: 0,
@@ -1233,19 +1232,25 @@ export class PdfPageStack {
 
     // Draw the page bitmap into `canvas` (already sized by the caller to
     // outW x outH). Sharp-clip contract: fullW/fullH are the FULL page
-    // size in output px at the clip's scale; the worker renders the
-    // full-size bitmap and crops the outW x outH region at
-    // (offsetX, offsetY) — output (display) pixels, ints. For a base
-    // render fullW/outW and fullH/outH are the same size, offset 0.
-    // Both offset spellings are passed; the client contract names it
-    // offsetX.
-    async #renderPdfiumPage(index, canvas, { outW, outH, offsetX = 0, offsetY = 0, fullW, fullH }) {
+    // size in output px at the clip's scale and region {x,y,w,h} (same
+    // output px) opts into the worker's region render (matrix clip
+    // for rotation 0, transparent full-size crop fallback otherwise,
+    // typed render-too-large over caps). offsetX/offsetY still name
+    // the crop window as fallback. For a base render fullW/outW and
+    // fullH/outH are the same size, offset 0, no region.
+    async #renderPdfiumPage(index, canvas, { outW, outH, offsetX = 0, offsetY = 0, fullW, fullH, region }) {
         const book = this.#view.book
         const opts = {
             outW, outH, offsetX, offsetY, offsetXPx: offsetX, offsetYPx: offsetY,
         }
         if (fullW > 0) opts.fullW = Math.round(fullW)
         if (fullH > 0) opts.fullH = Math.round(fullH)
+        if (region && typeof region === 'object') {
+            opts.region = {
+                x: Math.round(region.x || 0), y: Math.round(region.y || 0),
+                w: Math.round(region.w || outW), h: Math.round(region.h || outH),
+            }
+        }
         if (typeof book?.renderPageToCanvas === 'function') {
             return book.renderPageToCanvas(index, canvas, opts)
         }
@@ -2153,6 +2158,27 @@ export class PdfPageStack {
         }
     }
 
+    // Reusable offscreen scratch canvas for rasterizing into: base
+    // and sharp-clip renders paint HERE first, and the visible
+    // canvas is resized+copied only when the bitmap lands (same
+    // task), so a zoom re-render never blanks the page while its
+    // round-trip queues in the single worker. Never in the DOM,
+    // never stashed (stash gate is canvasPainted, reset at render
+    // start), never the sharp canvas. One per entry, created
+    // lazily; freed (width=0) on unload/destroy.
+    #ensureScratch(entry) {
+        if (!entry.scratchCanvas) {
+            entry.scratchCanvas = document.createElement('canvas')
+        }
+        return entry.scratchCanvas
+    }
+
+    #freeScratch(entry) {
+        const scratch = entry?.scratchCanvas
+        if (!scratch) return
+        try { scratch.width = 0; scratch.height = 0 } catch { /* detached */ }
+    }
+
     // --- Detached bitmap LRU (scroll-back fast path) ---
     #dropBitmap(index) {
         const snap = this.#bitmapCache.get(index)
@@ -2379,17 +2405,15 @@ export class PdfPageStack {
                 // it there and no sharp overlay is needed. Past that the
                 // capped base would be upscaled soft, so render the base
                 // smaller and cover the visible region with a sharp clip
-                // (full-size bitmap cropped to the clip; see
-                // #renderSharpClip). Gates: unrotated pages only (the
-                // crop path is validated for rotation 0; rotated pages
-                // keep the capped base), and the full-size bitmap at
-                // the desired output scale must fit the worker's
-                // FULL_RENDER_MAX_PIXELS cap or the page is base-only.
-                const fullWPx = Math.ceil(cssW * desiredOutput)
-                const fullHPx = Math.ceil(cssH * desiredOutput)
+                // via the worker's region mode (clip-sized bitmap only;
+                // its crop fallback re-checks the full-area cap and
+                // throws typed render-too-large, caught in
+                // #renderSharpClip as base-only for the page). Gate:
+                // unrotated pages only (region matrix path is
+                // validated for rotation 0; rotated pages keep the
+                // capped base).
                 const clipCapable = fullOutput < desiredOutput - 1e-6
                     && !(pdfiumRotationOf(dims.rotation) % 360)
-                    && fullWPx * fullHPx <= FULL_RENDER_MAX_PIXELS
                 const outputScale = clipCapable
                     ? Math.min(desiredOutput, Math.sqrt(BASE_FALLBACK_CAP / fullArea))
                     : fullOutput
@@ -2439,17 +2463,28 @@ export class PdfPageStack {
                     entry.pageEl.dataset.rotation = String(dims.rotation || 0)
 
                     const { canvas } = entry
-                    canvas.width = renderW
-                    canvas.height = renderH
                     // The page box owns CSS dimensions (aspect-ratio); the
                     // bitmap follows at 100% so resizes need no inline writes.
                     canvas.style.width = '100%'
                     canvas.style.height = '100%'
-                    await this.#renderPdfiumPage(entry.index, canvas, {
+                    // NEVER resize the visible canvas before the new
+                    // bitmap arrives: width assignment clears it, and
+                    // the worker round-trip can queue behind every
+                    // other page's zoom raster (blank flash). Rasterize
+                    // into the scratch canvas instead; the old bitmap
+                    // CSS-stretches to the new layout box meanwhile
+                    // (soft but visible), then swap atomically below.
+                    const scratch = this.#ensureScratch(entry)
+                    scratch.width = renderW
+                    scratch.height = renderH
+                    await this.#renderPdfiumPage(entry.index, scratch, {
                         outW: renderW, outH: renderH, offsetX: 0, offsetY: 0,
                         fullW: renderW, fullH: renderH,
                     })
                     if (stale()) return entry
+                    canvas.width = renderW
+                    canvas.height = renderH
+                    canvas.getContext('2d').drawImage(scratch, 0, 0)
                     // The base canvas is paintable from here on
                     // (canvasPainted): release the raster slot so the
                     // next queued raster starts now, resolve canvas
@@ -2791,13 +2826,15 @@ export class PdfPageStack {
     }
 
     // Render the visible region of a page into the sharp overlay
-    // canvas at full output scale: the worker renders the full page
-    // at fullW x fullH (output px at the clip scale) and crops the
-    // clip canvas's outW x outH region at (offsetX, offsetY), so the
-    // clip is pixel-identical to the corresponding region of a full
-    // render. Renders are not cancelable; the clip token guards
-    // visibility. A typed full-render-too-large error falls back to
-    // the capped base for this page (clipCapable off) — the sharp
+    // canvas at full output scale: region mode asks the worker to
+    // render only the clip (fullW/fullH still give the full-page
+    // output scale; offsetX/offsetY retained as the crop-fallback
+    // window), so the clip is pixel-identical to the corresponding
+    // region of a full render without rasterizing the whole page.
+    // Renders are not cancelable; the clip token guards visibility.
+    // A typed render-too-large error (region bitmap over cap, or
+    // the worker's crop fallback over its full-area cap) falls back
+    // to the capped base for this page (clipCapable off) — the sharp
     // path must never fail the render itself.
     #renderSharpClip(entry, mainToken = null) {
         if (entry.clipRendering) return entry.clipRendering
@@ -2815,8 +2852,8 @@ export class PdfPageStack {
         const canvas = entry.sharpCanvas
         entry.clipRendering = (async () => {
             try {
-                canvas.width = Math.max(1, Math.ceil(clip.w * clip.outScale))
-                canvas.height = Math.max(1, Math.ceil(clip.h * clip.outScale))
+                const clipW = Math.max(1, Math.ceil(clip.w * clip.outScale))
+                const clipH = Math.max(1, Math.ceil(clip.h * clip.outScale))
                 canvas.style.left = `${clip.x}px`
                 canvas.style.top = `${clip.y}px`
                 canvas.style.width = `${clip.w}px`
@@ -2826,17 +2863,29 @@ export class PdfPageStack {
                 const cssH = entry.pageEl.clientHeight
                 const fullW = Math.ceil(cssW * clip.outScale)
                 const fullH = Math.ceil(cssH * clip.outScale)
-                if (fullW * fullH > FULL_RENDER_MAX_PIXELS) {
-                    entry.clipCapable = false
-                    return null
-                }
-                await this.#renderPdfiumPage(entry.index, canvas, {
-                    outW: canvas.width, outH: canvas.height,
+                const regionX = Math.round(clip.x * clip.outScale)
+                const regionY = Math.round(clip.y * clip.outScale)
+                // Same no-blank rule as base renders: rasterize into
+                // the scratch canvas (never resize the visible sharp
+                // canvas until its replacement bitmap has landed;
+                // the capped base shows underneath while hidden).
+                // A superseded clip may still paint scratch first —
+                // the base render that superseded it repaints scratch
+                // in full afterwards (worker calls serialize), and
+                // the stale check below keeps it off the sharp canvas.
+                const scratch = this.#ensureScratch(entry)
+                scratch.width = clipW
+                scratch.height = clipH
+                await this.#renderPdfiumPage(entry.index, scratch, {
+                    outW: clipW, outH: clipH,
                     fullW, fullH,
-                    offsetX: Math.round(clip.x * clip.outScale),
-                    offsetY: Math.round(clip.y * clip.outScale),
+                    offsetX: regionX, offsetY: regionY,
+                    region: { x: regionX, y: regionY, w: clipW, h: clipH },
                 })
                 if (stale()) return null
+                canvas.width = clipW
+                canvas.height = clipH
+                canvas.getContext('2d').drawImage(scratch, 0, 0)
                 entry.clip = clip
                 canvas.style.visibility = 'visible'
                 return clip
@@ -2952,10 +3001,15 @@ export class PdfPageStack {
     }
 
     #unloadPage(entry) {
-        // Pending idle sharp work and queued (not yet started) renders
-        // for this entry are dead the moment it leaves retention:
-        // cancel/resolve them before any stash bookkeeping.
+        // Pending idle sharp/zoom work and queued (not yet started)
+        // renders for this entry are dead the moment it leaves
+        // retention: cancel/resolve them before any stash bookkeeping.
+        // The scratch canvas is freed here (never stashed): sizing it
+        // back up is cheap, retaining a full-size buffer per unloaded
+        // entry across a 1,376pp book is not.
         this.#cancelSharpIdle(entry)
+        this.#cancelZoomIdle(entry)
+        this.#freeScratch(entry)
         this.#cancelQueuedRenders(entry)
         // Cancel any force render chained on the in-flight one: the
         // pending promise's identity check will refuse to re-render
@@ -4097,6 +4151,53 @@ export class PdfPageStack {
         this.#emitProgressFromScroll()
     }
 
+    // Deferred zoom re-render for retained-but-off-viewport pages:
+    // forcing every retained page at commit queued a serial raster
+    // per page in the single worker, delaying the visible page's
+    // sharp repaint by ~a second each. Off-viewport entries repaint
+    // on idle instead (usually the observer/render guards have
+    // already handled them by then); the fire-time rechecks make a
+    // stale schedule a no-op. One pending schedule per entry.
+    #scheduleZoomIdle(entry) {
+        this.#cancelZoomIdle(entry)
+        if (this.#destroyed) return
+        const token = entry.token
+        const gatedRun = () => {
+            entry.zoomIdleHandle = null
+            entry.zoomIdleKind = null
+            if (this.#destroyed || this.#pinch?.previewing || this.#wheelZoom
+                || entry.token !== token) return
+            // Already handled (observer render, newer zoom commit, or
+            // a render in flight whose force chain covers this zoom):
+            // #renderPage's own guards dedupe, but skip the call when
+            // the entry left retention meanwhile.
+            if (!this.#entryInRetention(entry)) return
+            this.#renderPage(entry, { force: true }).catch(() => {})
+        }
+        if (typeof requestIdleCallback === 'function') {
+            entry.zoomIdleHandle = requestIdleCallback(gatedRun, { timeout: 250 })
+            entry.zoomIdleKind = 'idle'
+        } else {
+            entry.zoomIdleHandle = setTimeout(gatedRun, 250)
+            entry.zoomIdleKind = 'timeout'
+        }
+    }
+
+    #cancelZoomIdle(entry) {
+        const handle = entry.zoomIdleHandle
+        if (handle == null) return
+        entry.zoomIdleHandle = null
+        const kind = entry.zoomIdleKind
+        entry.zoomIdleKind = null
+        try {
+            if (kind === 'idle' && typeof cancelIdleCallback === 'function') {
+                cancelIdleCallback(handle)
+            } else {
+                clearTimeout(handle)
+            }
+        } catch { /* already fired */ }
+    }
+
     #renderZoomedPages() {
         if (this.#destroyed) return
         const container = this.#container
@@ -4113,9 +4214,17 @@ export class PdfPageStack {
         for (const entry of sorted) {
             const top = this.#entryTop(entry)
             const height = this.#cssHeight(entry)
-            if (entry.rendered || entry.rendering
-                || (top + height > viewTop && top < viewBottom)) {
+            const intersects = top + height > viewTop && top < viewBottom
+            if (intersects || entry.rendering) {
+                // Visible now, or already rendering (the force call
+                // coalesces onto its chain): repaint immediately.
                 this.#renderPage(entry, { force: true }).catch(() => {})
+            } else if (entry.rendered) {
+                // Retained but off-viewport: its bitmap stays visible
+                // (CSS-stretched) until the idle repaint; forcing it
+                // now would only queue worker time ahead of pages
+                // the reader can actually see.
+                this.#scheduleZoomIdle(entry)
             }
         }
     }
@@ -5147,6 +5256,8 @@ export class PdfPageStack {
             entry.renderTask = null
             entry.clipTask = null
             this.#cancelSharpIdle(entry)
+            this.#cancelZoomIdle(entry)
+            this.#freeScratch(entry)
         }
         this.#textModels.clear()
         this.#textModelPromises.clear()

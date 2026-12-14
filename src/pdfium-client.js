@@ -4,6 +4,23 @@
 // FIFO queue (the wasm instance is single-threaded state -- renders,
 // text, links etc. must never interleave on the open document).
 //
+// Render protocol:
+// - base/crop: renderPage(i, canvas, {outW, outH, offsetX, offsetY,
+//   fullW, fullH}) -- worker rasterizes fit to (fullW x fullH)
+//   (defaults outW x outH) and crops [offsetX..+outW) x
+//   [offsetY..+outH) into the returned bitmap. Bit-exact vs base.
+// - region (opt-in sharp clips): {region:{x, y, w, h}} in OUTPUT
+//   px of the full-page render at (fullW x fullH) scale; region.x/y
+//   replace offsetX/offsetY, outW/outH are the returned bitmap
+//   size (caller should set them to region.w/h). For effective
+//   page rotation 0 the worker renders only the clip via
+//   RenderPageBitmapWithMatrix (translate -x,-y; clip = bitmap);
+//   for rotated pages, or if that matrix render comes back blank,
+//   it transparently falls back to the crop protocol above.
+//   Caps: region mode outW*outH (bitmap), crop mode fullW*fullH;
+//   over-cap throws RangeError code 'render-too-large' client-side
+//   (worker enforces the same caps before allocating).
+//
 // Invariants preserved from the PDF.js stack this replaces:
 // - getPageDims returns DISPLAY dims at scale 1 (swapped for 90/270
 //   rotation), matching pdf.js getViewport({scale:1}) semantics.
@@ -185,7 +202,7 @@ export class PdfiumBook {
   // unless given). Area over the cap is rejected client-side with
   // a typed RangeError (.code === 'render-too-large') before any
   // worker allocation -- the worker enforces the same cap.
-  async renderPage(i, canvas, { outW, outH, offsetX = 0, offsetY = 0, fullW, fullH } = {}) {
+  async renderPage(i, canvas, { outW, outH, offsetX = 0, offsetY = 0, fullW, fullH, region } = {}) {
     this.#assertLive()
     const w = Math.round(outW ?? canvas?.width ?? 0)
     const h = Math.round(outH ?? canvas?.height ?? 0)
@@ -193,16 +210,28 @@ export class PdfiumBook {
     const fw = Math.round(fullW ?? w)
     const fh = Math.round(fullH ?? h)
     if (!(fw > 0 && fh > 0)) throw new RangeError('renderPage requires positive fullW/fullH')
-    if (fw * fh > RENDER_MAX_PIXELS) {
-      const err = new RangeError(`render area ${fw}x${fh} exceeds ${RENDER_MAX_PIXELS} pixels`)
+    const useRegion = !!region && typeof region === 'object'
+    const tooLarge = (a, b) => {
+      const err = new RangeError(`render area ${a}x${b} exceeds ${RENDER_MAX_PIXELS} pixels`)
       err.code = 'render-too-large'
-      throw err
+      return err
+    }
+    // Region mode allocates only the clip-sized bitmap on the fast
+    // path; its crop fallback re-checks fullW*fullH in the worker.
+    if (useRegion ? w * h > RENDER_MAX_PIXELS : fw * fh > RENDER_MAX_PIXELS) {
+      throw tooLarge(useRegion ? w : fw, useRegion ? h : fh)
     }
     const msg = await this.#rpc('render', {
       index: i, outW: w, outH: h,
       offsetX: Math.round(offsetX) || 0,
       offsetY: Math.round(offsetY) || 0,
       fullW: fw, fullH: fh,
+      region: useRegion ? {
+        x: Math.round(region.x || 0) | 0,
+        y: Math.round(region.y || 0) | 0,
+        w: Math.round(region.w || w) | 0,
+        h: Math.round(region.h || h) | 0,
+      } : null,
     })
     const bitmap = msg.bitmap
     if (!bitmap) throw new Error('pdfium render returned no bitmap')

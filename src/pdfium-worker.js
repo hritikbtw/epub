@@ -59,12 +59,12 @@
 //   Consequence: URI link annots yield rect (+dest when present)
 //   but no url string. Link dest extraction above works.
 // - Sharp clips: FPDF_RenderPageBitmapWithMatrix with a clip-sized
-//   bitmap works for rotation 0 (6ms vs 591ms full render at zoom2
-//   on yang, 99.7% channels identical, AA-edge diffs only) but
-//   renders BLANK for /Rotate 90/180 pages in this fork (verified).
-//   The shipped path is therefore the uniform fullW/fullH crop:
-//   render fit to (fullW x fullH), crop [offset, offset+out) in the
-//   copy loop -- bit-exact against a base render at the same size.
+//   bitmap works ONLY for rotation 0 (6ms vs 591ms full render at
+//   zoom2 on yang, 99.7% channels identical, AA-edge diffs only);
+//   for /Rotate 90/180 pages it renders BLANK in this fork
+//   (verified). Region mode therefore gates on rotation==0 and
+//   falls back to the fullW/fullH crop protocol (bit-exact vs a
+//   base render) for rotated pages or a blank matrix result.
 import { init } from '../vendor/pdfium/index.browser.js'
 
 const RENDER_FLAGS = 0x01 // fork FPDF_RENDER_ANNOT (see header note)
@@ -533,28 +533,143 @@ async function handleOpen(bytes) {
   return { pageCount, metadata, toc }
 }
 
-// Sharp-clip protocol (B2): the page is rasterized fit to
-// (fullW x fullH) -- the caller's full-page size at the target
-// scale -- and the [offsetX, offsetX+outW) x [offsetY, +outH)
-// window is cropped into the returned outW x outH bitmap in the
-// copy loop. Bit-exact against a base render at (fullW,fullH).
+// Sharp-clip protocols:
+// - crop (default): rasterize fit to (fullW x fullH), crop the
+//   [offsetX, offsetX+outW) x [offsetY, +outH) window in the copy
+//   loop. Bit-exact against a base render at (fullW,fullH).
+// - region (opt-in, {x,y,w,h} in full-page output px):
+//   RenderPageBitmapWithMatrix into a clip-sized bitmap, matrix =
+//   scale(fullW/displayW, fullH/displayH) then translate(-x,-y),
+//   clip rect = (0,0,outW,outH). Rotation 0 only; rotated pages
+//   and blank results fall back to crop with offset=(x,y).
 // fullW/fullH default to outW/outH (plain full-page render).
+// Caps: crop mode fullW*fullH, region mode outW*outH (bitmap);
+// a region-mode crop fallback re-checks fullW*fullH before alloc.
 const RENDER_MAX_PIXELS = 24_000_000
 
-function handleRender(index, outW, outH, offsetX, offsetY, fullW, fullH) {
+function renderTooLarge(w, h) {
+  const err = new Error(`render area ${w}x${h} exceeds ${RENDER_MAX_PIXELS} pixels`)
+  err.code = 'render-too-large'
+  return err
+}
+
+// Copy the [offX,offX+outW) x [offY,offY+outH) window of a BGRA
+// premultiplied source buffer into a fresh outW x outH
+// ImageBitmap, un-premultiplying to straight RGBA. Outside the
+// source stays opaque white (dst prefilled). Returns the bitmap
+// plus whether any source pixel differed from fill white
+// (blank detection for the region fast path).
+function copyCropBitmap(pix, srcW, srcH, offX, offY, outW, outH) {
+  const stride = srcW * 4
+  const canvas = new OffscreenCanvas(outW, outH)
+  const ctx = canvas.getContext('2d')
+  const img = ctx.createImageData(outW, outH)
+  const dst = img.data
+  dst.fill(255)
+  const heap = raw().HEAPU8
+  let anyNonWhite = false
+  for (let y = 0; y < outH; y++) {
+    const sy = y + offY
+    if (sy < 0 || sy >= srcH) continue
+    const rowBase = pix + sy * stride
+    let di = y * outW * 4
+    for (let x = 0; x < outW; x++, di += 4) {
+      const sx = x + offX
+      if (sx < 0 || sx >= srcW) continue
+      const si = rowBase + sx * 4
+      const b = heap[si]
+      const g = heap[si + 1]
+      const r = heap[si + 2]
+      const a = heap[si + 3]
+      if (b !== 255 || g !== 255 || r !== 255 || a !== 255) anyNonWhite = true
+      if (a === 0 || a === 255) {
+        // a==0: leave dst white (premultiplied transparent edge
+        // over the white fill) instead of copying black.
+        if (a !== 0) {
+          dst[di] = r; dst[di + 1] = g; dst[di + 2] = b; dst[di + 3] = a
+        }
+      } else {
+        dst[di] = Math.min(255, Math.round((r * 255) / a))
+        dst[di + 1] = Math.min(255, Math.round((g * 255) / a))
+        dst[di + 2] = Math.min(255, Math.round((b * 255) / a))
+        dst[di + 3] = a
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+  return { bitmap: canvas.transferToImageBitmap(), anyNonWhite }
+}
+
+// Region fast path (rotation 0 pages only, caller-gated): render
+// only the clip into an outW x outH bitmap via WithMatrix.
+// Returns null on any failure/blank so the caller falls back to
+// the crop protocol. Matrix maps display space (PDFium pre-applies
+// the display matrix: flip-Y at rotation 0) to device space:
+// scale by (fullW/dispW, fullH/dispH), translate by (-regX,-regY).
+// Clip rect is the device bitmap rect. NOTE: probe-verified in
+// this fork for rotation 0 (blank for 90/180 -- caller gates).
+function tryRegionMatrix(page, outW, outH, fullW, fullH, regX, regY) {
+  const dispW = M.FPDF_GetPageWidthF(page)
+  const dispH = M.FPDF_GetPageHeightF(page)
+  if (!(dispW > 0 && dispH > 0)) return null
+  const stride = outW * 4
+  const pix = malloc(stride * outH)
+  let bmp = 0
+  let mat = 0
+  let clip = 0
+  try {
+    bmp = M.FPDFBitmap_CreateEx(outW, outH, BITMAP_BGRA, pix, stride)
+    if (!bmp) return null
+    M.FPDFBitmap_FillRect(bmp, 0, 0, outW, outH, 0xffffffff)
+    mat = malloc(24)
+    clip = malloc(16)
+    const setF = (ptr, v) => raw().setValue(ptr, v, 'float')
+    const sx = fullW / dispW
+    const sy = fullH / dispH
+    ;[sx, 0, 0, sy, -regX, -regY].forEach((v, i) => setF(mat + i * 4, v))
+    ;[0, 0, outW, outH].forEach((v, i) => setF(clip + i * 4, v))
+    M.FPDF_RenderPageBitmapWithMatrix(bmp, page, mat, clip, RENDER_FLAGS)
+    const { bitmap, anyNonWhite } = copyCropBitmap(pix, outW, outH, 0, 0, outW, outH)
+    if (!anyNonWhite) {
+      try { bitmap.close() } catch { /* ignore */ }
+      return null // blank: caller falls back to crop
+    }
+    return { bitmap, width: outW, height: outH }
+  } catch {
+    return null
+  } finally {
+    if (bmp) M.FPDFBitmap_Destroy(bmp)
+    if (mat) free(mat)
+    if (clip) free(clip)
+    free(pix)
+  }
+}
+
+function handleRender(index, outW, outH, offsetX, offsetY, fullW, fullH, region) {
   outW = Math.max(1, Math.round(outW) | 0)
   outH = Math.max(1, Math.round(outH) | 0)
   offsetX = Math.round(offsetX) | 0
   offsetY = Math.round(offsetY) | 0
   fullW = fullW > 0 ? Math.round(fullW) | 0 : outW
   fullH = fullH > 0 ? Math.round(fullH) | 0 : outH
-  if (fullW * fullH > RENDER_MAX_PIXELS) {
-    const err = new Error(`render area ${fullW}x${fullH} exceeds ${RENDER_MAX_PIXELS} pixels`)
-    err.code = 'render-too-large'
-    throw err
+  const useRegion = !!region && typeof region === 'object'
+  const regX = useRegion ? Math.round(region.x || 0) | 0 : offsetX
+  const regY = useRegion ? Math.round(region.y || 0) | 0 : offsetY
+  if (useRegion) {
+    if (outW * outH > RENDER_MAX_PIXELS) throw renderTooLarge(outW, outH)
+  } else if (fullW * fullH > RENDER_MAX_PIXELS) {
+    throw renderTooLarge(fullW, fullH)
   }
+  if (useRegion) { offsetX = regX; offsetY = regY } // crop fallback window
   return withLoadedPage(index, page => {
     const rotation = ((M.FPDFPage_GetRotation(page) % 4) + 4) % 4
+    // Region fast path: rotation-0 pages only (fork blanks rotated
+    // pages via WithMatrix). Blank/error -> crop fallback below.
+    if (useRegion && rotation === 0) {
+      const fast = tryRegionMatrix(page, outW, outH, fullW, fullH, regX, regY)
+      if (fast) return fast
+    }
+    if (fullW * fullH > RENDER_MAX_PIXELS) throw renderTooLarge(fullW, fullH)
     // Fork rendering uses an EXTERNALLY malloc'd pixel buffer via
     // CreateEx(w,h,BGRA,pixelPtr,stride), read back from pixelPtr
     // (the embedpdf engine's rasterize() does exactly this). The
@@ -578,42 +693,7 @@ function handleRender(index, outW, outH, offsetX, offsetY, fullW, fullH) {
       // start_x/start_y to FPDF_RenderPageBitmap renders BLANK in
       // this fork (verified), so offsets never go through the API.
       M.FPDF_RenderPageBitmap(bmp, page, 0, 0, fullW, fullH, rotation, RENDER_FLAGS)
-      const canvas = new OffscreenCanvas(outW, outH)
-      const ctx = canvas.getContext('2d')
-      const img = ctx.createImageData(outW, outH)
-      const dst = img.data
-      dst.fill(255) // white outside the shifted page (page-bg color)
-      const heap = raw().HEAPU8
-      for (let y = 0; y < outH; y++) {
-        const sy = y + offsetY
-        if (sy < 0 || sy >= fullH) continue
-        const rowBase = pix + sy * stride
-        let di = y * outW * 4
-        for (let x = 0; x < outW; x++, di += 4) {
-          const sx = x + offsetX
-          if (sx < 0 || sx >= fullW) continue
-          const si = rowBase + sx * 4
-          const b = heap[si]
-          const g = heap[si + 1]
-          const r = heap[si + 2]
-          const a = heap[si + 3]
-          if (a === 0 || a === 255) {
-            // a==0: leave dst white (premultiplied transparent page
-            // edge over the white fill) instead of copying black.
-            if (a !== 0) {
-              dst[di] = r; dst[di + 1] = g; dst[di + 2] = b; dst[di + 3] = a
-            }
-          } else {
-            // BGRA premultiplied -> RGBA straight, un-premultiply.
-            dst[di] = Math.min(255, Math.round((r * 255) / a))
-            dst[di + 1] = Math.min(255, Math.round((g * 255) / a))
-            dst[di + 2] = Math.min(255, Math.round((b * 255) / a))
-            dst[di + 3] = a
-          }
-        }
-      }
-      ctx.putImageData(img, 0, 0)
-      const bitmap = canvas.transferToImageBitmap()
+      const { bitmap } = copyCropBitmap(pix, fullW, fullH, offsetX, offsetY, outW, outH)
       return { bitmap, width: outW, height: outH }
     } finally {
       if (bmp) M.FPDFBitmap_Destroy(bmp)
@@ -868,7 +948,7 @@ async function handle(msg) {
       }
       case 'render': {
         requireDoc()
-        const r = handleRender(msg.index, msg.outW, msg.outH, msg.offsetX || 0, msg.offsetY || 0, msg.fullW, msg.fullH)
+        const r = handleRender(msg.index, msg.outW, msg.outH, msg.offsetX || 0, msg.offsetY || 0, msg.fullW, msg.fullH, msg.region || null)
         result = { width: r.width, height: r.height }
         self.postMessage({ id, type: 'result', result, bitmap: r.bitmap }, [r.bitmap])
         return
