@@ -1,7 +1,12 @@
-import { escapeHtml, formatRelativeTime, getCoverPalette, formatBytes } from './utils.js'
+import { escapeHtml, formatRelativeTime, getCoverPalette, formatBytes, debounce } from './utils.js'
 
 export class LibraryView {
-    #coverUrls = []
+    // One object URL per book id, reused across renders (the continue
+    // card and the grid card for the same book share it). Entries are
+    // revoked only when their blob is replaced or when a full render()
+    // no longer lists that book (e.g. after deletion).
+    #coverUrls = new Map()
+    #uncachedCoverUrls = []
     #books = []
     #searchQuery = ''
     #sortBy = 'lastOpened'
@@ -16,14 +21,16 @@ export class LibraryView {
         const searchInput = document.getElementById('library-search')
         const sortSelect = document.getElementById('library-sort')
 
+        const renderGridDebounced = debounce(() => this.#renderGrid(), 150)
+
         searchInput?.addEventListener('input', e => {
             this.#searchQuery = e.target.value.trim().toLowerCase()
-            this.#renderGrid()
+            renderGridDebounced()
         })
 
         sortSelect?.addEventListener('change', e => {
             this.#sortBy = e.target.value
-            this.#renderGrid()
+            renderGridDebounced()
         })
 
         document.getElementById('empty-browse-btn')?.addEventListener('click', () => {
@@ -31,16 +38,42 @@ export class LibraryView {
         })
     }
 
-    #revokeCoverUrls() {
-        for (const url of this.#coverUrls) URL.revokeObjectURL(url)
-        this.#coverUrls = []
+    // Revoke cached cover URLs whose book is no longer in the library.
+    // Kept books keep their URL so re-renders do not re-decode the cover.
+    #pruneCoverUrls(books) {
+        const present = new Set((books || []).map(b => b?.id))
+        for (const [id, entry] of this.#coverUrls) {
+            if (!present.has(id)) {
+                URL.revokeObjectURL(entry.url)
+                this.#coverUrls.delete(id)
+            }
+        }
+        for (const url of this.#uncachedCoverUrls) URL.revokeObjectURL(url)
+        this.#uncachedCoverUrls = []
     }
 
     #makeCoverMarkup(book) {
         if (book.cover instanceof Blob && book.cover.size > 0) {
+            const id = book.id
+            if (id != null && id !== '') {
+                const cached = this.#coverUrls.get(id)
+                // Reuse by identity, or by size+type: every getAllBooks()
+                // re-read clones a fresh Blob object from IndexedDB, so
+                // identity alone would miss on every full render. A book's
+                // cover is written once at import, so for a given id a
+                // size+type match is the same cover.
+                if (cached && (cached.blob === book.cover
+                    || (cached.size === book.cover.size && cached.type === book.cover.type))) {
+                    return `<img class="book-cover-img" src="${cached.url}" alt="" loading="lazy" decoding="async">`
+                }
+                if (cached) URL.revokeObjectURL(cached.url)
+                const url = URL.createObjectURL(book.cover)
+                this.#coverUrls.set(id, { blob: book.cover, url, size: book.cover.size, type: book.cover.type })
+                return `<img class="book-cover-img" src="${url}" alt="" loading="lazy" decoding="async">`
+            }
             const url = URL.createObjectURL(book.cover)
-            this.#coverUrls.push(url)
-            return `<img class="book-cover-img" src="${url}" alt="" loading="lazy">`
+            this.#uncachedCoverUrls.push(url)
+            return `<img class="book-cover-img" src="${url}" alt="" loading="lazy" decoding="async">`
         }
         const palette = getCoverPalette(book.title)
         return `
@@ -55,7 +88,7 @@ export class LibraryView {
 
     render(books) {
         this.#books = books || []
-        this.#revokeCoverUrls()
+        this.#pruneCoverUrls(this.#books)
 
         const emptyEl = document.getElementById('library-empty')
         const shelfEl = document.getElementById('library-shelf')

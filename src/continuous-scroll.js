@@ -7,6 +7,11 @@ const PDF_WIDTH_PRESETS = {
     wide: '1240px',
 }
 
+// Most-recently-unloaded section iframes kept detached for reuse.
+// Pooled entries skip section.unload() (and its loader refcount drop)
+// until evicted beyond this size; see #poolPut.
+const POOLED_SECTION_IFRAMES = 3
+
 const debounce = (fn, wait = 120) => {
     let t
     return (...args) => {
@@ -28,6 +33,24 @@ export class ContinuousScroller {
     #currentBookIndex = 0
     #currentCfi = null
     #destroyed = false
+    // Section loads are capped: every load builds an iframe and parses a
+    // full chapter, so unbounded observer-driven loads saturate the
+    // main thread in bursts. At most 2 in flight, queued FIFO.
+    #inFlightLoads = 0
+    #loadQueue = []
+    // Cached wrapper offsetTops, aligned with #sections. Rebuilt lazily
+    // after a first height measurement and delta-shifted by
+    // #noteHeight when a known section height changes, so scroll
+    // progress does not re-read offsetTop for every section per emit.
+    #prefixTops = null
+    // Detached iframes retained for reuse, keyed by bookIndex in LRU
+    // (insertion) order. Entries keep iframe/doc/overlayer/src and
+    // their loader ref while pooled; loaded=false marks them inactive.
+    #iframePool = new Map()
+    // Section position of the last exact-CFI emit (see
+    // #emitProgressFromScroll); -1 forces an exact computation.
+    #lastCfiPos = -1
+    #progressSettleTimer = null
 
     constructor(containerEl, view, settings, callbacks) {
         this.#container = containerEl
@@ -60,6 +83,8 @@ export class ContinuousScroller {
         // Compute normalized fraction ranges per section
         let acc = 0
         this.#container.replaceChildren()
+        this.#prefixTops = null
+        this.#lastCfiPos = -1
         const inner = document.createElement('div')
         inner.className = 'cscroll-column'
         this.#applyColumnWidth(inner)
@@ -91,6 +116,7 @@ export class ContinuousScroller {
 
             const entry = {
                 bookIndex: item.bookIndex,
+                pos,
                 section: item.section,
                 wrapper,
                 frameWrap,
@@ -103,6 +129,24 @@ export class ContinuousScroller {
                 size: item.size,
                 startFrac,
                 endFrac,
+                // Last rendered iframe height (reserved minHeight while
+                // unloaded/pooled); null until first measured.
+                lastH: null,
+                heightRaf: 0,
+                styleRaf: 0,
+                // src/pdfOnZoom from section.load(), retained while pooled
+                // so reuse does not re-load (extra loader ref) the section.
+                src: null,
+                pdfOnZoom: null,
+                // True between section.load() and the matching
+                // section.unload(); guards exactly-one release.
+                refHeld: false,
+                // Near-viewport (wanted) flag: set by the observer from
+                // intersection, and by programmatic navigation (open /
+                // goTo) for entries they load directly. Queued loads for
+                // entries that scrolled out of the margin are skipped
+                // instead of parsing a chapter nobody is looking at.
+                nearViewport: false,
             }
             this.#sectionByBookIndex.set(item.bookIndex, entry)
             return entry
@@ -115,11 +159,17 @@ export class ContinuousScroller {
                 const sec = this.#sectionByBookIndex.get(idx)
                 if (!sec) continue
                 if (!io.isIntersecting) {
-                    // PDF canvases are large. Keep only the pages near the
-                    // viewport alive; the reserved height keeps scroll stable.
-                    if (this.#view.book?.isPDF) this.#unloadSection(sec)
+                    sec.nearViewport = false
+                    // Keep only nearby sections alive (PDF canvases are
+                    // the extreme case, but a long EPUB otherwise grows
+                    // DOM/iframe count without bound and slows down the
+                    // longer you scroll). Reserved height keeps scroll
+                    // position stable; highlights redraw on reload via
+                    // onSectionReady.
+                    this.#unloadSection(sec)
                     continue
                 }
+                sec.nearViewport = true
                 if (!sec.loaded && !sec.loadingPromise) {
                     this.#loadSection(sec)
                 }
@@ -143,6 +193,15 @@ export class ContinuousScroller {
             if (this.#destroyed) return
             this.#callbacks.onScrollStart?.()
             reportScroll()
+            // Exact CFI is only worth its cost on a section change or
+            // once scrolling settles (350ms quiet); debounced emits in
+            // between carry fraction + the last exact CFI.
+            clearTimeout(this.#progressSettleTimer)
+            this.#progressSettleTimer = setTimeout(() => {
+                this.#progressSettleTimer = null
+                if (this.#destroyed || this.#isProgrammaticScroll) return
+                this.#emitProgressFromScroll(true)
+            }, 350)
         }
         this.#container.addEventListener('scroll', this.#scrollHandler, { passive: true })
 
@@ -150,9 +209,13 @@ export class ContinuousScroller {
         if (startTarget != null) {
             await this.goTo(startTarget, false)
         } else if (this.#sections.length) {
+            // Programmatic initial loads are wanted even though the
+            // observer may not have reported intersection yet.
+            this.#sections[0].nearViewport = true
+            if (this.#sections[1]) this.#sections[1].nearViewport = true
             await this.#loadSection(this.#sections[0])
             if (this.#sections[1]) this.#loadSection(this.#sections[1])
-            this.#emitProgressFromScroll()
+            this.#emitProgressFromScroll(true)
         }
     }
 
@@ -195,53 +258,206 @@ export class ContinuousScroller {
         `
     }
 
-    async #loadSection(entry) {
+    #loadSection(entry) {
+        if (entry.loaded) return Promise.resolve(entry)
+        if (entry.loadingPromise) return entry.loadingPromise
+        if (entry.queuePromise) return entry.queuePromise
+        // Assign BEFORE pumping: the pump runs synchronously inside the
+        // Promise executor and clears queuePromise when it shifts the
+        // entry — assigning after construction would resurrect a stale
+        // resolved promise that blocks every later reload of the entry.
+        let resolveQueue
+        const promise = new Promise(resolve => { resolveQueue = resolve })
+        entry.queuePromise = promise
+        this.#loadQueue.push({ entry, resolve: resolveQueue })
+        this.#pumpLoadQueue()
+        return promise
+    }
+
+    #pumpLoadQueue() {
+        while (this.#inFlightLoads < 2 && this.#loadQueue.length) {
+            const { entry, resolve } = this.#loadQueue.shift()
+            entry.queuePromise = null
+            if (this.#destroyed || entry.loaded) { resolve(entry); continue }
+            // Queue-skip: the section scrolled out of the margin while
+            // waiting for a load slot. Resolve without loading; a later
+            // intersecting report re-queues it via #loadSection.
+            if (!entry.nearViewport) { resolve(entry); continue }
+            this.#inFlightLoads++
+            this.#loadSectionNow(entry).then(done => {
+                this.#inFlightLoads--
+                this.#pumpLoadQueue()
+                resolve(done || entry)
+            }).catch(() => {
+                this.#inFlightLoads--
+                this.#pumpLoadQueue()
+                resolve(entry)
+            })
+        }
+    }
+
+    // Resolve on iframe load OR error: a failed blob fetch must not
+    // hang the load queue forever waiting for a load that never comes.
+    // cancel() removes both listeners (e.g. pooled fast-restore wins
+    // the race without any navigation happening).
+    #waitIframeSettled(iframe) {
+        let onEvent
+        const promise = new Promise(resolve => {
+            onEvent = () => resolve()
+            iframe.addEventListener('load', onEvent, { once: true })
+            iframe.addEventListener('error', onEvent, { once: true })
+        })
+        return {
+            promise,
+            cancel: () => {
+                iframe.removeEventListener('load', onEvent)
+                iframe.removeEventListener('error', onEvent)
+            },
+        }
+    }
+
+    async #loadSectionNow(entry) {
         if (entry.loaded) return entry
         if (entry.loadingPromise) return entry.loadingPromise
 
         entry.loadingPromise = (async () => {
+            let ro
             try {
-                const srcOption = await entry.section.load()
-                if (this.#destroyed || !srcOption) return entry
-                const src = typeof srcOption === 'string' ? srcOption : srcOption.src
-                const pdfOnZoom = typeof srcOption === 'object' ? srcOption.onZoom : null
-                if (!src) return entry
+                let iframe = null
+                let doc = null
+                let pdfOnZoom = entry.pdfOnZoom || null
+                // True only when the pooled iframe's browsing context
+                // survived detach: its doc, overlayer and iframe event
+                // listeners are still valid, so setup below is skipped.
+                let fastRestore = false
 
-                const iframe = document.createElement('iframe')
-                iframe.className = 'cscroll-iframe'
-                iframe.setAttribute('sandbox', 'allow-same-origin allow-scripts')
-                iframe.setAttribute('scrolling', 'no')
-                iframe.style.width = '100%'
-                iframe.style.border = '0'
-                iframe.style.display = 'block'
+                if (this.#iframePool.get(entry.bookIndex) === entry && entry.iframe && entry.src) {
+                    // Pooled reuse: do NOT call section.load() again. The
+                    // pooled entry still holds the loader refcount
+                    // (section.unload() was skipped while pooled), so a
+                    // second load() would leak a ref per reload cycle.
+                    this.#iframePool.delete(entry.bookIndex)
+                    iframe = entry.iframe
+                    if (entry.lastH != null) iframe.style.height = `${entry.lastH}px`
+                    const staleDoc = entry.doc
+                    const settled = this.#waitIframeSettled(iframe)
+                    entry.frameWrap.replaceChildren(iframe)
+                    entry.frameWrap.style.minHeight = '0'
+                    if (staleDoc && iframe.contentDocument === staleDoc) {
+                        // Context survived detach: no navigation will fire,
+                        // so waiting for load would hang. Fast-restore on
+                        // the same doc regardless of doc.body (style/RO
+                        // setup below tolerates a missing body). Cancel
+                        // the settle wait so its listeners do not linger.
+                        settled.cancel()
+                        doc = staleDoc
+                        fastRestore = true
+                    } else if (staleDoc) {
+                        // Race the load/error settle against the retained
+                        // context becoming visible as the same document
+                        // (contentDocument can lag the reinsertion).
+                        let loadFired = false
+                        settled.promise.then(() => { loadFired = true })
+                        await Promise.race([
+                            settled.promise,
+                            (async () => {
+                                while (!loadFired && !this.#destroyed && iframe.contentDocument !== staleDoc) {
+                                    await new Promise(r => setTimeout(r, 16))
+                                }
+                            })(),
+                        ])
+                        settled.cancel()
+                        if (iframe.contentDocument === staleDoc) {
+                            doc = staleDoc
+                            fastRestore = true
+                        } else {
+                            // Context discarded on detach (Chrome):
+                            // reinsertion reloaded the retained src into
+                            // a fresh document, wired up below on this node.
+                            doc = iframe.contentDocument
+                        }
+                    } else {
+                        await settled.promise
+                        settled.cancel()
+                        doc = iframe.contentDocument
+                    }
+                } else {
+                    const srcOption = await entry.section.load()
+                    if (srcOption) entry.refHeld = true
+                    // Recheck after the await: destroyed, or the section
+                    // scrolled out of the near margin while load() was
+                    // in flight. Release the loader ref load() just took
+                    // and bail before creating/parsing an iframe.
+                    if (this.#destroyed || !entry.nearViewport) {
+                        this.#releaseSectionRef(entry)
+                        return entry
+                    }
+                    if (!srcOption) return entry
+                    const src = typeof srcOption === 'string' ? srcOption : srcOption.src
+                    pdfOnZoom = typeof srcOption === 'object' ? srcOption.onZoom : null
+                    if (!src) {
+                        this.#releaseSectionRef(entry)
+                        return entry
+                    }
+                    entry.src = src
+                    entry.pdfOnZoom = pdfOnZoom
 
-                await new Promise(resolve => {
-                    iframe.addEventListener('load', () => resolve(), { once: true })
+                    iframe = document.createElement('iframe')
+                    iframe.className = 'cscroll-iframe'
+                    iframe.setAttribute('sandbox', 'allow-same-origin allow-scripts')
+                    iframe.setAttribute('scrolling', 'no')
+                    iframe.style.width = '100%'
+                    iframe.style.border = '0'
+                    iframe.style.display = 'block'
+
+                    const settled = this.#waitIframeSettled(iframe)
                     iframe.src = src
                     entry.frameWrap.replaceChildren(iframe)
-                })
+                    await settled.promise
+                    settled.cancel()
+                    doc = iframe.contentDocument
+                }
 
-                if (this.#destroyed) return entry
-                const doc = iframe.contentDocument
-                if (!doc) return entry
+                // The nearViewport check catches pooled restores abandoned
+                // while awaiting the iframe settle (fresh loads already
+                // bailed after section.load() above).
+                if (this.#destroyed || !doc || !entry.nearViewport) {
+                    this.#dropPooledRefs(entry)
+                    return entry
+                }
 
                 entry.iframe = iframe
                 entry.doc = doc
                 entry.loaded = true
 
-                // Inject styles
-                const styleEl = doc.createElement('style')
-                styleEl.dataset.folioStyle = 'true'
-                styleEl.textContent = this.#makeIframeCSS()
-                doc.head?.append(styleEl)
+                if (fastRestore) {
+                    // Doc survived detach: keep the existing style element
+                    // and overlayer, but refresh the stylesheet — settings
+                    // may have changed while pooled (updateStyles skips
+                    // unloaded sections).
+                    // Mirror updateStyles: create the style element if
+                    // the surviving doc somehow lost it.
+                    let styleEl = doc.querySelector('style[data-folio-style]')
+                    if (!styleEl) {
+                        styleEl = doc.createElement('style')
+                        styleEl.dataset.folioStyle = 'true'
+                        doc.head?.append(styleEl)
+                    }
+                    styleEl.textContent = this.#makeIframeCSS()
+                } else {
+                    // Inject styles
+                    const styleEl = doc.createElement('style')
+                    styleEl.dataset.folioStyle = 'true'
+                    styleEl.textContent = this.#makeIframeCSS()
+                    doc.head?.append(styleEl)
 
-                // Setup Overlayer for highlights
-                const overlayer = new Overlayer()
-                doc.documentElement.style.position = 'relative'
-                doc.body?.append(overlayer.element)
-                entry.overlayer = overlayer
+                    // Setup Overlayer for highlights
+                    const overlayer = new Overlayer()
+                    doc.documentElement.style.position = 'relative'
+                    doc.body?.append(overlayer.element)
+                    entry.overlayer = overlayer
+                }
 
-                let ro
                 if (pdfOnZoom) {
                     // PDF sections are one-page documents. Render each at the
                     // exact CSS width of the column (times devicePixelRatio), so
@@ -268,6 +484,10 @@ export class ContinuousScroller {
                             if (this.#destroyed || !entry.loaded || entry.iframe !== iframe) return
                             iframe.style.height = `${Math.round(pageHeight * scale)}px`
                             entry.frameWrap.style.minHeight = '0'
+                            entry.lastH = Math.round(pageHeight * scale)
+                            // PDF heights come from frameWrap width, not
+                            // doc scrollHeight: rebuild tops lazily.
+                            this.#prefixTops = null
                             entry.overlayer?.redraw()
                         } finally {
                             rendering = false
@@ -281,29 +501,39 @@ export class ContinuousScroller {
                     await new Promise(r => requestAnimationFrame(r))
                     await renderPdf()
                 } else {
-                    // Height sync helper for reflowable HTML sections
-                    const syncHeight = () => {
-                        if (this.#destroyed || !entry.doc?.documentElement) return
-                        const h = Math.max(
-                            entry.doc.documentElement.scrollHeight || 0,
-                            entry.doc.body?.scrollHeight || 0,
-                            120
-                        )
-                        iframe.style.height = `${h}px`
-                        entry.frameWrap.style.minHeight = '0'
-                        entry.overlayer?.redraw()
-                    }
+                    // Height sync helper for reflowable HTML sections.
+                    // Coalesced to one rAF per section (#scheduleSyncHeight)
+                    // and observing body only: observing documentElement
+                    // re-triggers on our own iframe-height writes (the
+                    // html box follows the iframe content height), a
+                    // feedback loop of redundant sync/redraw passes.
+                    const syncHeight = () => this.#scheduleSyncHeight(entry, iframe, doc)
 
                     syncHeight()
                     doc.fonts?.ready?.then(() => syncHeight())
                     ro = new ResizeObserver(() => syncHeight())
-                    ro.observe(doc.documentElement)
                     if (doc.body) ro.observe(doc.body)
+                    // Fast-restore can resurrect a same doc whose body is
+                    // not materialized yet; observing documentElement is
+                    // the fallback (feedback-loop risk above only applies
+                    // while body exists to observe instead).
+                    else if (doc.documentElement) ro.observe(doc.documentElement)
+                }
+                // Recheck before publishing ro: an unload/destroy during
+                // the PDF await above supersedes this load. Publishing
+                // would leak the observer on a pooled/unloaded entry
+                // (entry.resizeObs is the only disconnect path).
+                if (this.#destroyed || !entry.loaded || entry.iframe !== iframe) {
+                    ro?.disconnect()
+                    this.#dropPooledRefs(entry)
+                    return entry
                 }
                 entry.resizeObs = ro
 
-                // Bind interactions inside iframe
-                this.#bindIframeEvents(entry)
+                // Bind interactions inside iframe. On a fast restore the
+                // doc listeners from the first load are still attached;
+                // binding again would double-fire every handler.
+                if (!fastRestore) this.#bindIframeEvents(entry)
 
                 // Draw saved highlights for this section
                 this.#callbacks.onSectionReady?.(entry.bookIndex)
@@ -311,6 +541,9 @@ export class ContinuousScroller {
                 return entry
             } catch (err) {
                 console.warn(`ContinuousScroller failed to load section ${entry.bookIndex}`, err)
+                ro?.disconnect()
+                if (entry.resizeObs === ro) entry.resizeObs = null
+                if (!entry.loaded) this.#dropPooledRefs(entry)
                 return entry
             }
         })()
@@ -322,18 +555,135 @@ export class ContinuousScroller {
         return loadPromise
     }
 
-    #unloadSection(entry) {
-        if (!entry.loaded) return
-        const h = entry.iframe?.getBoundingClientRect().height || entry.frameWrap.offsetHeight
+    // foliate's Loader refcounts each section's blob assets;
+    // section.unload() decrements (and revokes at zero). Refcounts may
+    // be imperfect for shared assets, so guard the call and track held
+    // state ourselves: exactly one unload per load, never two.
+    #releaseSectionRef(entry) {
+        if (!entry.refHeld) return
+        entry.refHeld = false
+        try {
+            entry.section?.unload?.()
+        } catch (err) {
+            console.warn(`ContinuousScroller failed to unload section ${entry.bookIndex}`, err)
+        }
+    }
+
+    // Release the loader ref and forget iframe/doc/src. Restores the
+    // reserved frame height first so dropping refs never leaves a
+    // zombie iframe in frameWrap or a collapsed wrapper behind.
+    #dropPooledRefs(entry) {
         entry.resizeObs?.disconnect()
         entry.resizeObs = null
+        this.#cancelSectionRafs(entry)
+        this.#iframePool.delete(entry.bookIndex)
+        // Detach any iframe still in frameWrap (fresh-load failures
+        // append the node before entry.iframe is assigned, so this
+        // cannot rely on entry.iframe) and restore the reserved
+        // minHeight BEFORE lastH is forgotten below, keeping wrapper
+        // height / prefix tops honest. frameWrap holds only the iframe.
+        const reserved = entry.lastH != null
+            ? Math.max(120, Math.round(entry.lastH))
+            : Math.max(120, Math.round(
+                parseFloat(entry.frameWrap.style.minHeight)
+                || entry.frameWrap.offsetHeight
+                || 120))
         entry.frameWrap.replaceChildren()
-        entry.frameWrap.style.minHeight = `${Math.max(120, Math.round(h))}px`
+        entry.frameWrap.style.minHeight = `${reserved}px`
+        this.#noteHeight(entry, reserved)
+        this.#releaseSectionRef(entry)
         entry.iframe = null
         entry.doc = null
         entry.overlayer = null
+        entry.src = null
+        entry.pdfOnZoom = null
+        entry.lastH = null
+    }
+
+    #poolPut(entry) {
+        this.#iframePool.delete(entry.bookIndex)
+        this.#iframePool.set(entry.bookIndex, entry)
+        while (this.#iframePool.size > POOLED_SECTION_IFRAMES) {
+            const [oldKey, old] = this.#iframePool.entries().next().value
+            this.#iframePool.delete(oldKey)
+            // Evicted beyond the pool: only now section.unload() runs
+            // (dropping the Loader ref) and the detached iframe is freed.
+            this.#dropPooledRefs(old)
+        }
+    }
+
+    // Record a section's rendered height and keep #prefixTops honest.
+    // A first measurement (placeholder -> real height, or after pool
+    // eviction reset it to null) dirties the cache for a lazy rebuild;
+    // later changes delta-shift every top below this section — the
+    // wrapper height tracks the iframe height while loaded and the
+    // reserved minHeight while pooled, so the delta is exact.
+    #noteHeight(entry, h) {
+        const prev = entry.lastH
+        entry.lastH = h
+        if (prev == null) {
+            this.#prefixTops = null
+            return
+        }
+        const delta = h - prev
+        if (delta && this.#prefixTops) {
+            for (let i = entry.pos + 1; i < this.#prefixTops.length; i++) {
+                this.#prefixTops[i] += delta
+            }
+        }
+    }
+
+    // Write a new iframe height. Returns false (and writes/redraws
+    // nothing) when the height is unchanged.
+    #applyHeight(entry, iframe, h) {
+        if (entry.lastH === h) return false
+        iframe.style.height = `${h}px`
+        entry.frameWrap.style.minHeight = '0'
+        this.#noteHeight(entry, h)
+        entry.overlayer?.redraw()
+        return true
+    }
+
+    #scheduleSyncHeight(entry, iframe, doc) {
+        if (this.#destroyed || entry.heightRaf) return
+        entry.heightRaf = requestAnimationFrame(() => {
+            entry.heightRaf = 0
+            if (this.#destroyed || !entry.loaded || entry.iframe !== iframe || entry.doc !== doc) return
+            const h = Math.max(
+                doc.documentElement?.scrollHeight || 0,
+                doc.body?.scrollHeight || 0,
+                120
+            )
+            this.#applyHeight(entry, iframe, h)
+        })
+    }
+
+    #cancelSectionRafs(entry) {
+        if (entry.heightRaf) cancelAnimationFrame(entry.heightRaf)
+        if (entry.styleRaf) cancelAnimationFrame(entry.styleRaf)
+        entry.heightRaf = 0
+        entry.styleRaf = 0
+    }
+
+    #unloadSection(entry) {
+        if (!entry.loaded) return
+        const h = entry.iframe?.getBoundingClientRect().height || entry.frameWrap.offsetHeight
+        this.#cancelSectionRafs(entry)
+        entry.resizeObs?.disconnect()
+        entry.resizeObs = null
+        // Detach into the reuse pool instead of dropping the iframe
+        // outright: pooled entries skip section.unload() (loader ref
+        // kept, blob URL stays valid) until evicted beyond the pool.
+        // The reserved height keeps the wrapper height — and therefore
+        // every prefix top below it — stable while detached.
+        entry.frameWrap.replaceChildren()
+        const reserved = Math.max(120, Math.round(h))
+        entry.frameWrap.style.minHeight = `${reserved}px`
+        this.#noteHeight(entry, reserved)
         entry.loaded = false
         entry.loadingPromise = null
+        entry.queuePromise = null
+        this.#poolPut(entry)
     }
 
     #bindIframeEvents(entry) {
@@ -427,6 +777,10 @@ export class ContinuousScroller {
         this.#settings = settings
         const col = this.#container.querySelector('.cscroll-column')
         if (col) this.#applyColumnWidth(col)
+        // Column width / typography changes shift many section heights
+        // at once; dirty the tops for one accurate rebuild on the next
+        // emit instead of trusting per-section deltas through the change.
+        this.#prefixTops = null
 
         // PDF pages are re-rendered by their own ResizeObserver; rebuilding
         // their height from scrollHeight would use pre-DPR layout pixels.
@@ -442,15 +796,24 @@ export class ContinuousScroller {
                 entry.doc.head?.append(styleEl)
             }
             styleEl.textContent = css
-            requestAnimationFrame(() => {
-                if (!entry.doc?.documentElement || !entry.iframe) return
+            // Coalesce per section: repeated settings changes before
+            // the next frame must not queue a height sync + redraw
+            // per call. A pending frame measures with the latest CSS.
+            if (entry.styleRaf) continue
+            const docAt = entry.doc
+            const iframeAt = entry.iframe
+            entry.styleRaf = requestAnimationFrame(() => {
+                entry.styleRaf = 0
+                if (this.#destroyed || !entry.loaded || entry.doc !== docAt || entry.iframe !== iframeAt) return
                 const h = Math.max(
-                    entry.doc.documentElement.scrollHeight || 0,
-                    entry.doc.body?.scrollHeight || 0,
+                    docAt.documentElement?.scrollHeight || 0,
+                    docAt.body?.scrollHeight || 0,
                     120
                 )
-                entry.iframe.style.height = `${h}px`
-                entry.overlayer?.redraw()
+                // #applyHeight skips write/redraw when unchanged; force
+                // one redraw then, since the style change may have moved
+                // highlights within the same total height.
+                if (!this.#applyHeight(entry, iframeAt, h)) entry.overlayer?.redraw()
             })
         }
     }
@@ -463,11 +826,21 @@ export class ContinuousScroller {
 
         this.#isProgrammaticScroll = true
         try {
+            // Programmatic loads bypass the observer's near-viewport
+            // gate: mark wanted so the queue pump / post-load recheck
+            // do not skip the very section being navigated to.
+            entry.nearViewport = true
             await this.#loadSection(entry)
             // Preload adjacent sections so scrolling immediately works in both directions
-            const pos = this.#sections.indexOf(entry)
-            if (pos > 0) this.#loadSection(this.#sections[pos - 1])
-            if (pos < this.#sections.length - 1) this.#loadSection(this.#sections[pos + 1])
+            const pos = entry.pos
+            if (pos > 0) {
+                this.#sections[pos - 1].nearViewport = true
+                this.#loadSection(this.#sections[pos - 1])
+            }
+            if (pos < this.#sections.length - 1) {
+                this.#sections[pos + 1].nearViewport = true
+                this.#loadSection(this.#sections[pos + 1])
+            }
 
             // Wait a frame for iframe height to settle
             await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
@@ -497,7 +870,7 @@ export class ContinuousScroller {
             await new Promise(resolve => {
                 setTimeout(() => {
                     this.#isProgrammaticScroll = false
-                    if (!this.#destroyed) this.#emitProgressFromScroll()
+                    if (!this.#destroyed) this.#emitProgressFromScroll(true)
                     resolve()
                 }, smooth ? 380 : 100)
             })
@@ -514,6 +887,7 @@ export class ContinuousScroller {
 
         this.#isProgrammaticScroll = true
         try {
+            entry.nearViewport = true
             await this.#loadSection(entry)
             await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
             const top = entry.wrapper.offsetTop + localFrac * Math.max(0, entry.wrapper.offsetHeight - this.#container.clientHeight * 0.5)
@@ -522,7 +896,7 @@ export class ContinuousScroller {
         } finally {
             setTimeout(() => {
                 this.#isProgrammaticScroll = false
-                if (!this.#destroyed) this.#emitProgressFromScroll()
+                if (!this.#destroyed) this.#emitProgressFromScroll(true)
             }, 100)
         }
     }
@@ -555,40 +929,75 @@ export class ContinuousScroller {
         }
     }
 
-    #emitProgressFromScroll() {
+    #rebuildPrefixTops() {
+        this.#prefixTops = this.#sections.map(sec => sec.wrapper.offsetTop)
+    }
+
+    // settle=true requests a fresh exact CFI (see below); plain calls
+    // are the debounced mid-scroll emits.
+    #emitProgressFromScroll(settle = false) {
         if (!this.#sections.length) return
         const scrollTop = this.#container.scrollTop
         const probeY = scrollTop + 100
 
-        let active = this.#sections[0]
-        for (const sec of this.#sections) {
-            if (sec.wrapper.offsetTop <= probeY) active = sec
-            else break
+        if (!this.#prefixTops) this.#rebuildPrefixTops()
+        // Binary search: last section whose cached top is at/above probe.
+        let lo = 0
+        let hi = this.#sections.length - 1
+        let pos = 0
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1
+            if (this.#prefixTops[mid] <= probeY) {
+                pos = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
         }
+        const active = this.#sections[pos]
 
         const height = Math.max(1, active.wrapper.offsetHeight)
-        const localFrac = Math.max(0, Math.min(1, (probeY - active.wrapper.offsetTop) / height))
+        const localFrac = Math.max(0, Math.min(1, (probeY - this.#prefixTops[pos]) / height))
         const fraction = active.startFrac + localFrac * (active.endFrac - active.startFrac)
 
         this.#currentBookIndex = active.bookIndex
-        let cfi = active.section.cfi || this.#view.getCFI(active.bookIndex)
-        try {
-            const iframe = active.iframe
-            const frameRect = iframe?.getBoundingClientRect()
-            if (frameRect && active.doc?.caretRangeFromPoint) {
-                const containerRect = this.#container.getBoundingClientRect()
-                const y = containerRect.top + 100 - frameRect.top
-                if (y >= 0 && y <= frameRect.height) {
-                    const x = Math.max(4, Math.min(frameRect.width - 4, frameRect.width / 2))
-                    const range = active.doc.caretRangeFromPoint(x, y)
-                    if (range) {
-                        const exact = this.#view.getCFI(active.bookIndex, range)
-                        if (exact) cfi = exact
+        // The reader persists whatever cfi we emit (lastCfi wins over
+        // fraction on resume, and layout-switch resume reads
+        // currentCfi), so never emit a section-start CFI over a good
+        // exact one. Recompute exact only on a section change or a
+        // settle emit (scroll quiet 350ms, or a programmatic landing);
+        // in between reuse the last exact CFI for this section — the
+        // fraction above still advances on every emit, and the settle
+        // emit lands before the reader's 600ms progress-save debounce.
+        const sectionChanged = pos !== this.#lastCfiPos
+        let cfi
+        if (settle || sectionChanged || this.#currentCfi == null) {
+            let exact = null
+            try {
+                const iframe = active.iframe
+                const frameRect = iframe?.getBoundingClientRect()
+                if (frameRect && active.doc?.caretRangeFromPoint) {
+                    const containerRect = this.#container.getBoundingClientRect()
+                    const y = containerRect.top + 100 - frameRect.top
+                    if (y >= 0 && y <= frameRect.height) {
+                        const x = Math.max(4, Math.min(frameRect.width - 4, frameRect.width / 2))
+                        const range = active.doc.caretRangeFromPoint(x, y)
+                        if (range) exact = this.#view.getCFI(active.bookIndex, range)
                     }
                 }
+            } catch {
+                // fall back below
             }
-        } catch {
-            // fall back to the section CFI
+            if (exact) cfi = exact
+            else if (!sectionChanged && this.#currentCfi) cfi = this.#currentCfi
+            else cfi = active.section.cfi || this.#view.getCFI(active.bookIndex)
+            // Only pin #lastCfiPos on a real exact CFI: if the section
+            // was still loading (or caret lookup missed), leaving it
+            // stale makes the next emit retry the exact computation
+            // instead of reusing the section-start fallback forever.
+            if (exact) this.#lastCfiPos = pos
+        } else {
+            cfi = this.#currentCfi
         }
         this.#currentCfi = cfi
 
@@ -599,13 +1008,19 @@ export class ContinuousScroller {
             pageItem: progressInfo.pageItem,
             cfi,
             index: active.bookIndex,
-            sectionPos: this.#sections.indexOf(active),
+            sectionPos: pos,
             sectionCount: this.#sections.length,
         })
     }
 
     destroy() {
         this.#destroyed = true
+        clearTimeout(this.#progressSettleTimer)
+        this.#progressSettleTimer = null
+        for (const { entry, resolve } of this.#loadQueue.splice(0)) {
+            entry.queuePromise = null
+            resolve(entry)
+        }
         this.#observer?.disconnect()
         this.#observer = null
         if (this.#scrollHandler) {
@@ -613,8 +1028,21 @@ export class ContinuousScroller {
             this.#scrollHandler = null
         }
         for (const entry of this.#sections) {
+            this.#cancelSectionRafs(entry)
             entry.resizeObs?.disconnect()
+            entry.resizeObs = null
+            // Loaded sections release their loader ref now; pooled
+            // (detached) sections are released via the pool drain
+            // below. In-flight loads release via their destroyed
+            // checks in #loadSectionNow. #releaseSectionRef's held
+            // flag makes a double release impossible.
+            if (entry.loaded) this.#releaseSectionRef(entry)
         }
+        for (const entry of this.#iframePool.values()) {
+            this.#releaseSectionRef(entry)
+        }
+        this.#iframePool.clear()
+        this.#prefixTops = null
         this.#sections = []
         this.#sectionByBookIndex.clear()
         this.#container.replaceChildren()

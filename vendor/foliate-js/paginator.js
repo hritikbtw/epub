@@ -344,9 +344,15 @@ class View {
         const { width, height, margin } = this.#layout
         const vertical = this.#vertical
         const doc = this.document
+        // Read all computed styles before writing any element: interleaving
+        // writes with reads forces a synchronous style recalc per element.
+        const sizes = []
         for (const el of doc.body.querySelectorAll('img, svg, video')) {
             // preserve max size if they are already set
             const { maxHeight, maxWidth } = doc.defaultView.getComputedStyle(el)
+            sizes.push([el, maxHeight, maxWidth])
+        }
+        for (const [el, maxHeight, maxWidth] of sizes) {
             setStylesImportant(el, {
                 'max-height': vertical
                     ? (maxHeight !== 'none' && maxHeight !== '0px' ? maxHeight : '100%')
@@ -418,7 +424,7 @@ class View {
         return this.#overlayer
     }
     destroy() {
-        if (this.document) this.#observer.unobserve(this.document.body)
+        if (this.document?.body) this.#observer.unobserve(this.document.body)
     }
 }
 
@@ -451,6 +457,8 @@ export class Paginator extends HTMLElement {
     #touchState
     #touchScrolled
     #lastVisibleRange
+    #renderFrame = null // rAF id while a coalesced render() is pending
+    #lastRelocate = null // dedupe key of the last dispatched relocate
     constructor() {
         super()
         this.#root.innerHTML = `<style>
@@ -754,7 +762,29 @@ export class Paginator extends HTMLElement {
         return { height, width, margin, gap, columnWidth }
     }
     render() {
+        // Coalesce concurrent triggers (ResizeObserver, attribute changes)
+        // into a single render on the next frame instead of re-laying out
+        // once per trigger. Navigation entry points flush a pending render
+        // synchronously (see #flushRender) so they never measure against
+        // a stale layout.
+        if (this.#renderFrame != null) return
+        this.#renderFrame = requestAnimationFrame(() => {
+            this.#renderFrame = null
+            this.#renderNow()
+        })
+    }
+    #flushRender() {
+        if (this.#renderFrame == null) return
+        cancelAnimationFrame(this.#renderFrame)
+        this.#renderFrame = null
+        this.#renderNow()
+    }
+    #renderNow() {
         if (!this.#view) return
+        // #beforeRender recreates the head/foot marginals; reset the
+        // relocate dedupe key so the re-anchor below redispatches and
+        // the new marginals get refilled even at the same position.
+        this.#lastRelocate = null
         this.#view.render(this.#beforeRender({
             vertical: this.#vertical,
             rtl: this.#rtl,
@@ -793,6 +823,7 @@ export class Paginator extends HTMLElement {
         return Math.round(this.viewSize / this.size)
     }
     scrollBy(dx, dy) {
+        this.#flushRender()
         const delta = this.#vertical ? dy : dx
         const element = this.#container
         const { scrollProp } = this
@@ -804,6 +835,7 @@ export class Paginator extends HTMLElement {
             element[scrollProp] + delta))
     }
     snap(vx, vy) {
+        this.#flushRender()
         const velocity = this.#vertical ? vy : vx
         const [offset, a, b] = this.#scrollBounds
         const { start, end, pages, size } = this
@@ -921,6 +953,8 @@ export class Paginator extends HTMLElement {
         return this.#scrollToAnchor(anchor, select ? 'selection' : 'navigation')
     }
     async #scrollToAnchor(anchor, reason = 'anchor') {
+        // no-op when called from #renderNow (frame already cleared)
+        this.#flushRender()
         this.#anchor = anchor
         const rects = uncollapse(anchor)?.getClientRects?.()
         // if anchor is an element or a range
@@ -968,6 +1002,38 @@ export class Paginator extends HTMLElement {
             detail.fraction = (page - 1) / (pages - 2)
             detail.size = 1 / (pages - 2)
         }
+        // Dedupe only side-effect-free duplicates: a repeated `anchor`
+        // relocate at the same position (render/load re-anchoring), or a
+        // repeated `scroll` relocate at the same position (debounced
+        // scroll settling -- the first already replaced history with the
+        // same CFI). #getVisibleRange() returns a fresh Range each call,
+        // so compare index + range start/end containers and offsets plus
+        // the derived fraction/size, and require the exact same reason.
+        // Every other reason always dispatches: `selection`/`navigation`
+        // place the caret in the relocate listener above, and
+        // `page`/`snap` (and the first `scroll`) update history in
+        // view.#onRelocate.
+        const key = {
+            index,
+            startContainer: range.startContainer,
+            startOffset: range.startOffset,
+            endContainer: range.endContainer,
+            endOffset: range.endOffset,
+            fraction: detail.fraction,
+            size: detail.size,
+            reason,
+        }
+        const last = this.#lastRelocate
+        if ((reason === 'anchor' || reason === 'scroll')
+            && last && last.reason === reason
+            && last.index === key.index
+            && last.startContainer === key.startContainer
+            && last.startOffset === key.startOffset
+            && last.endContainer === key.endContainer
+            && last.endOffset === key.endOffset
+            && last.fraction === key.fraction
+            && last.size === key.size) return
+        this.#lastRelocate = key
         this.dispatchEvent(new CustomEvent('relocate', { detail }))
     }
     async #display(promise) {
@@ -1004,6 +1070,7 @@ export class Paginator extends HTMLElement {
         return index >= 0 && index <= this.sections.length - 1
     }
     async #goTo({ index, anchor, select}) {
+        this.#flushRender()
         if (index === this.#index) await this.#display({ index, anchor, select })
         else {
             const oldIndex = this.#index
@@ -1060,6 +1127,7 @@ export class Paginator extends HTMLElement {
             if (this.sections[index]?.linear !== 'no') return index
     }
     async #turnPage(dir, distance) {
+        this.#flushRender()
         if (this.#locked) return
         this.#locked = true
         const prev = dir === -1
@@ -1121,10 +1189,21 @@ export class Paginator extends HTMLElement {
         this.#view.document.defaultView.focus()
     }
     destroy() {
+        if (this.#renderFrame != null) {
+            cancelAnimationFrame(this.#renderFrame)
+            this.#renderFrame = null
+        }
         this.#observer.unobserve(this)
-        this.#view.destroy()
+        // #view/#sections are only set once a section is displayed
+        // (open()); a renderer that was created but never opened --
+        // e.g. a footnote view's `scrolled` paginator -- must close
+        // cleanly instead of throwing on the way out.
+        this.#view?.destroy?.()
         this.#view = null
-        this.sections[this.#index]?.unload?.()
+        this.sections?.[this.#index]?.unload?.()
+        // reset so a repeat destroy() cannot double-unload the section
+        // (epub section unload decrements a loader refcount)
+        this.#index = -1
         this.#mediaQuery.removeEventListener('change', this.#mediaQueryListener)
     }
 }

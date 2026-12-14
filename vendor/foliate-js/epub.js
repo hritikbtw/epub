@@ -119,14 +119,38 @@ const pathRelative = (from, to) => {
 
 const pathDirname = str => str.slice(0, str.lastIndexOf('/') + 1)
 
-// replace asynchronously and sequentially
-// same technique as https://stackoverflow.com/a/48032528
+// bound on parallel resource loads (per replacement group / pass)
+const LOAD_CONCURRENCY = 8
+
+// run `fn` over `items` with bounded concurrency, preserving input
+// order in the results; stop starting new work after the first rejection
+const mapBounded = async (items, limit, fn) => {
+    const results = new Array(items.length)
+    let cursor = 0
+    let failed = false
+    const workers = Array.from(
+        { length: Math.min(limit, items.length) },
+        async () => {
+            while (!failed && cursor < items.length) {
+                const i = cursor++
+                try { results[i] = await fn(items[i], i) }
+                catch (e) { failed = true; throw e }
+            }
+        })
+    await Promise.all(workers)
+    return results
+}
+
+// replace asynchronously, in parallel with bounded concurrency
+// (results are slotted by match index, so replacements land in exactly
+// the positions the sequential version produced)
+// same match-collection technique as https://stackoverflow.com/a/48032528
 const replaceSeries = async (str, regex, f) => {
     const matches = []
     str.replace(regex, (...args) => (matches.push(args), null))
-    const results = []
-    for (const args of matches) results.push(await f(...args))
-    return str.replace(regex, () => results.shift())
+    const results = await mapBounded(matches, LOAD_CONCURRENCY, args => f(...args))
+    let i = 0
+    return str.replace(regex, () => results[i++])
 }
 
 const regexEscape = str => str.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')
@@ -630,6 +654,15 @@ class Encryption {
     }
 }
 
+// href -> manifest item, first item wins (matching the previous
+// linear find() lookups); shared by Resources and the Loader fallback
+const byHrefMap = manifest => {
+    const map = new Map()
+    for (const item of manifest)
+        if (!map.has(item.href)) map.set(item.href, item)
+    return map
+}
+
 class Resources {
     constructor({ opf, resolveHref }) {
         this.opf = opf
@@ -647,6 +680,7 @@ class Resources {
                 return item
             })
         this.manifestById = new Map(this.manifest.map(item => [item.id, item]))
+        this.manifestByHref = byHrefMap(this.manifest)
         this.spine = $$itemref
             .map(getAttributes('idref', 'id', 'linear', 'properties'))
             .map(item => (item.properties = item.properties?.split(/\s/), item))
@@ -680,7 +714,7 @@ class Resources {
         return this.manifestById.get(id)
     }
     getItemByHref(href) {
-        return this.manifest.find(item => item.href === href)
+        return this.manifestByHref.get(href)
     }
     getItemByProperty(prop) {
         return this.manifest.find(item => item.properties?.includes(prop))
@@ -703,20 +737,51 @@ class Resources {
     }
 }
 
+// media type guessed from extension, for files present in the package
+// but absent from the manifest (see Loader.loadHref)
+const guessMediaType = href => ({
+    jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+    webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp',
+    svg: MIME.SVG, css: MIME.CSS, js: 'text/javascript',
+    xhtml: MIME.XHTML, html: MIME.HTML, xml: MIME.XML,
+}[href.split(/[?#]/)[0].split('.').pop()?.toLowerCase()] ?? 'application/octet-stream')
+
 class Loader {
     #cache = new Map()
     #children = new Map()
     #refCount = new Map()
+    #inflight = new Map()
+    #fetchSlots = 8
+    #fetchWaiters = []
     eventTarget = new EventTarget()
-    constructor({ loadText, loadBlob, resources }) {
+    constructor({ loadText, loadBlob, resources, opfDir = '' }) {
         this.loadText = loadText
         this.loadBlob = loadBlob
+        this.opfDir = opfDir
         this.manifest = resources.manifest
+        this.manifestByHref = resources.manifestByHref
+            ?? byHrefMap(resources.manifest)
         this.assets = resources.manifest
         // needed only when replacing in (X)HTML w/o parsing (see below)
         //.filter(({ mediaType }) => ![MIME.XHTML, MIME.HTML].includes(mediaType))
     }
-    async createURL(href, data, type, parent) {
+    // Loader-wide cap on concurrent leaf fetches (loadText/loadBlob).
+    // A slot is held only for the fetch itself and released before any
+    // recursive replacement work (loadReplaced children) or createURL
+    // transforms run, so a parent load waiting on its children can
+    // never starve them of slots. FIFO queue; a released slot is
+    // handed directly to the next waiter.
+    async #withFetchSlot(load) {
+        if (this.#fetchSlots > 0) this.#fetchSlots--
+        else await new Promise(resolve => this.#fetchWaiters.push(resolve))
+        try { return await load() }
+        finally {
+            const next = this.#fetchWaiters.shift()
+            if (next) next()
+            else this.#fetchSlots++
+        }
+    }
+    async createURL(href, data, type, parent, register = true) {
         if (!data) return ''
         const detail = { data, type }
         Object.defineProperty(detail, 'name', { value: href }) // readonly
@@ -725,16 +790,28 @@ class Loader {
         const newData = await event.detail.data
         const newType = await event.detail.type
         const url = URL.createObjectURL(new Blob([newData], { type: newType }))
-        this.#cache.set(href, url)
-        this.#refCount.set(href, 1)
-        if (parent) {
-            const childList = this.#children.get(parent)
-            if (childList) childList.push(href)
-            else this.#children.set(parent, [href])
+        // unregistered URLs (circular raw loads, see loadItem) must not
+        // touch #cache/#refCount/#children -- a load for the same href
+        // is still in flight and would be clobbered by these sets
+        if (register) {
+            this.#cache.set(href, url)
+            this.#refCount.set(href, 1)
+            if (parent) {
+                const childList = this.#children.get(parent)
+                if (childList) childList.push(href)
+                else this.#children.set(parent, [href])
+            }
         }
         return url
     }
     ref(href, parent) {
+        // No parent to dedupe against: always count the reference, and
+        // never record it under an `undefined` key in #children (every
+        // top-level load() caller owns one ref, matched by its unload())
+        if (parent == null) {
+            this.#refCount.set(href, this.#refCount.get(href) + 1)
+            return this.#cache.get(href)
+        }
         const childList = this.#children.get(parent)
         if (!childList?.includes(href)) {
             this.#refCount.set(href, this.#refCount.get(href) + 1)
@@ -745,7 +822,15 @@ class Loader {
         return this.#cache.get(href)
     }
     unref(href) {
-        if (!this.#refCount.has(href)) return
+        const drainChildren = () => {
+            const childList = this.#children.get(href)
+            if (childList) while (childList.length) this.unref(childList.pop())
+            this.#children.delete(href)
+        }
+        // Drain children even without a refCount entry: a partial-load
+        // failure can leave children registered under a parent that
+        // never completed registration -- they would leak forever.
+        if (!this.#refCount.has(href)) return drainChildren()
         const count = this.#refCount.get(href) - 1
         //console.log(`unreferencing ${href}, now ${count}`)
         if (count < 1) {
@@ -753,10 +838,7 @@ class Loader {
             URL.revokeObjectURL(this.#cache.get(href))
             this.#cache.delete(href)
             this.#refCount.delete(href)
-            // unref children
-            const childList = this.#children.get(href)
-            if (childList) while (childList.length) this.unref(childList.pop())
-            this.#children.delete(href)
+            drainChildren()
         } else this.#refCount.set(href, count)
     }
     // load manifest item, recursively loading all resources as needed
@@ -772,30 +854,129 @@ class Loader {
         if (!allow) return null
 
         const parent = parents.at(-1)
-        if (this.#cache.has(href)) return this.ref(href, parent)
 
-        const shouldReplace =
-            (isScript || [MIME.XHTML, MIME.HTML, MIME.CSS, MIME.SVG].includes(mediaType))
-            // prevent circular references
-            && parents.every(p => p !== href)
-        if (shouldReplace) return this.loadReplaced(item, parents)
-        // NOTE: this can be replaced with `Promise.try()`
-        const tryLoadBlob = Promise.resolve().then(() => this.loadBlob(href))
-        return this.createURL(href, tryLoadBlob, mediaType, parent)
+        // Parallel replacements (see loadReplaced) can request the same
+        // href concurrently: without dedupe each caller would miss the
+        // cache, load separately, and race createURL -- the last write
+        // would clobber #cache/#refCount and leak the earlier blob URL.
+        // Join the in-flight load and claim a reference exactly like the
+        // cache-hit path (ref() does not increment when this parent
+        // already references href; top-level refs always count).
+        // Exception: a caller whose own ancestor chain already contains
+        // href is the circular-reference case below -- joining the
+        // ancestor load it is waiting on would deadlock, so it falls
+        // through to the non-replacing load, as before.
+        // Bounded retry: if a joined load's cache entry was evicted
+        // (unref'd to zero) while we waited, or it produced no URL,
+        // fall through to a fresh load once instead of returning a
+        // dead/revoked URL.
+        for (let attempt = 0; ; attempt++) {
+            if (this.#cache.has(href)) return this.ref(href, parent)
+            const inflight = this.#inflight.get(href)
+            if (inflight && !parents.includes(href)) {
+                const url = await inflight
+                if (url && this.#cache.has(href)) {
+                    this.ref(href, parent)
+                    return url
+                }
+                if (attempt >= 1) return url
+                continue
+            }
+            const promise = (async () => {
+                const shouldReplace =
+                    (isScript || [MIME.XHTML, MIME.HTML, MIME.CSS, MIME.SVG].includes(mediaType))
+                    // prevent circular references
+                    && parents.every(p => p !== href)
+                if (shouldReplace) return this.loadReplaced(item, parents)
+                const tryLoadBlob = this.#withFetchSlot(() => this.loadBlob(href))
+                // Circular raw loads stay unregistered (see createURL):
+                // the ancestor load for this href is still in flight, and
+                // registering here would clobber its #cache/#refCount.
+                return this.createURL(href, tryLoadBlob, mediaType, parent,
+                    !parents.includes(href))
+            })()
+            if (inflight || parents.includes(href)) return promise
+            this.#inflight.set(href, promise)
+            try {
+                return await promise
+            } finally {
+                if (this.#inflight.get(href) === promise) this.#inflight.delete(href)
+            }
+        }
+    }
+    // Load a package file that has no manifest entry (some books ship
+    // images only in the zip): fetch it as a blob and return an
+    // unregistered blob URL (no #cache/#refCount entry, same treatment
+    // as circular raw loads). Returns null when no such entry exists.
+    // Concurrent loads of the same path share one fetch via #inflight;
+    // joining a registered in-flight load claims a normal reference.
+    async #loadUnlisted(href, parent) {
+        const inflight = this.#inflight.get(href)
+        if (inflight) {
+            const url = await inflight
+            if (url && this.#cache.has(href)) {
+                this.ref(href, parent)
+                return url
+            }
+            return url || null
+        }
+        const promise = (async () => {
+            let blob
+            try {
+                blob = await this.#withFetchSlot(() => this.loadBlob(href))
+            } catch { return null }
+            if (blob == null) return null
+            try {
+                return await this.createURL(href, blob, guessMediaType(href), parent, false)
+            } catch { return null }
+        })()
+        this.#inflight.set(href, promise)
+        try {
+            return await promise
+        } finally {
+            if (this.#inflight.get(href) === promise) this.#inflight.delete(href)
+        }
     }
     async loadHref(href, base, parents = []) {
         if (isExternal(href)) return href
         const path = resolveURL(href, base)
-        const item = this.manifest.find(item => item.href === path)
-        if (!item) return href
-        return this.loadItem(item, parents.concat(base))
+        const item = this.manifestByHref.get(path)
+        if (item) return this.loadItem(item, parents.concat(base))
+        // Manifest miss. The file may still exist in the package (some
+        // books ship images absent from the manifest): returning the
+        // relative href unchanged resolves it against the blob:
+        // document and 404s. Try, in order, the path resolved against
+        // the referencing file, against the package (OPF) directory,
+        // and the href as a package-root path; load the first that
+        // exists (manifest entries via the normal registered path,
+        // unlisted files as unregistered blobs). Truly absent files
+        // keep the previous fallback.
+        const candidates = []
+        const addCandidate = candidate => {
+            candidate = candidate?.split('#')[0]
+            if (candidate && !candidates.includes(candidate)) candidates.push(candidate)
+        }
+        addCandidate(path)
+        if (typeof href === 'string' && href) {
+            if (this.opfDir) addCandidate(resolveURL(href, this.opfDir))
+            addCandidate(href.replace(/^\//, ''))
+        }
+        for (const candidate of candidates) {
+            const manifestItem = this.manifestByHref.get(candidate)
+            if (manifestItem) return this.loadItem(manifestItem, parents.concat(base))
+            const url = await this.#loadUnlisted(candidate, base)
+            if (url) return url
+        }
+        return href
     }
     async loadReplaced(item, parents = []) {
         const { href, mediaType } = item
         const parent = parents.at(-1)
         let str = ''
         try {
-            str = await this.loadText(href)
+            // slot covers only this fetch, released before the child
+            // loads spawned by replacement below (see #withFetchSlot)
+            str = await this.#withFetchSlot(() => this.loadText(href))
         } catch (e) {
             return this.createURL(href, Promise.reject(e), mediaType, parent)
         }
@@ -837,27 +1018,36 @@ class Loader {
                 }
             }
             // replace hrefs (excluding anchors)
-            const replace = async (el, attr) => el.setAttribute(attr,
+            // Elements within a selector group are independent (each
+            // element appears in a group at most once and only its own
+            // attribute/text is written), so load them in parallel with
+            // bounded concurrency -- loadItem dedupes repeated hrefs --
+            // while keeping the groups themselves sequential, preserving
+            // the original replacement order.
+            const replaceAttr = async (el, attr) => el.setAttribute(attr,
                 await this.loadHref(el.getAttribute(attr), href, parents))
-            for (const el of doc.querySelectorAll('link[href]')) await replace(el, 'href')
-            for (const el of doc.querySelectorAll('[src]')) await replace(el, 'src')
-            for (const el of doc.querySelectorAll('[poster]')) await replace(el, 'poster')
-            for (const el of doc.querySelectorAll('object[data]')) await replace(el, 'data')
-            for (const el of doc.querySelectorAll('[*|href]:not([href])'))
+            const replaceGroup = (selector, fn) => mapBounded(
+                [...doc.querySelectorAll(selector)], LOAD_CONCURRENCY, fn)
+            await replaceGroup('link[href]', el => replaceAttr(el, 'href'))
+            await replaceGroup('[src]', el => replaceAttr(el, 'src'))
+            await replaceGroup('[poster]', el => replaceAttr(el, 'poster'))
+            await replaceGroup('object[data]', el => replaceAttr(el, 'data'))
+            await replaceGroup('[*|href]:not([href])', async el =>
                 el.setAttributeNS(NS.XLINK, 'href', await this.loadHref(
-                    el.getAttributeNS(NS.XLINK, 'href'), href, parents))
-            for (const el of doc.querySelectorAll('[srcset]'))
+                    el.getAttributeNS(NS.XLINK, 'href'), href, parents)))
+            await replaceGroup('[srcset]', async el =>
                 el.setAttribute('srcset', await replaceSeries(el.getAttribute('srcset'),
                     /(\s*)(.+?)\s*((?:\s[\d.]+[wx])+\s*(?:,|$)|,\s+|$)/g,
                     (_, p1, p2, p3) => this.loadHref(p2, href, parents)
-                        .then(p2 => `${p1}${p2}${p3}`)))
+                        .then(p2 => `${p1}${p2}${p3}`))))
             // replace inline styles
-            for (const el of doc.querySelectorAll('style'))
+            await replaceGroup('style', async el => {
                 if (el.textContent) el.textContent =
                     await this.replaceCSS(el.textContent, href, parents)
-            for (const el of doc.querySelectorAll('[style]'))
+            })
+            await replaceGroup('[style]', async el =>
                 el.setAttribute('style',
-                    await this.replaceCSS(el.getAttribute('style'), href, parents))
+                    await this.replaceCSS(el.getAttribute('style'), href, parents)))
             // TODO: replace inline scripts? probably not worth the trouble
             const result = new XMLSerializer().serializeToString(doc)
             return this.createURL(href, result, item.mediaType, parent)
@@ -974,6 +1164,7 @@ ${doc.querySelector('parsererror').innerText}`)
             loadBlob: uri => Promise.resolve(this.loadBlob(uri))
                 .then(this.#encryption.getDecoder(uri)),
             resources: this.resources,
+            opfDir: pathDirname(opfPath),
         })
         this.transformTarget = this.#loader.eventTarget
         this.sections = this.resources.spine.map((spineItem, index) => {

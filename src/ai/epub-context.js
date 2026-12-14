@@ -12,6 +12,20 @@
 
 const DEFAULT_MAX_CHARS = 8000
 const SEARCH_EXCERPT_RADIUS = 120
+// Bounded LRU for section text (see #sectionEntry). Both caps apply: at
+// most 32 sections, and at most ~8MB of retained string storage counted
+// across every cached form (original + whitespace-collapsed + lowercased,
+// 2 bytes per UTF-16 code unit). A whole-book scan therefore retains only
+// the most recently touched sections instead of pinning every section's
+// text for the lifetime of the context.
+const TEXT_CACHE_MAX_ENTRIES = 32
+const TEXT_CACHE_MAX_BYTES = 8_388_608
+// Macrotask yield cadence for whole-book scans: every N sections, so a
+// long scan stays responsive without a timer hop per section on
+// thousand-section books (pdf-stack yields between pages the same way).
+const SEARCH_YIELD_EVERY = 8
+
+const emptyEntry = () => ({ text: '', searchText: '', searchLower: '', bytes: 0 })
 
 const plainText = value => {
     if (value == null) return ''
@@ -28,6 +42,22 @@ const normalizeText = value => String(value || '')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+
+// Case-fold one code point at a time, keeping the original character when
+// its lowercase form changes length (e.g. Turkish İ, whose lowercase is
+// two code units). Plain toLocaleLowerCase() would expand such characters
+// and shift every later index in the lowercased haystack out of alignment
+// with searchText, corrupting hit text/excerpt slices. Length-stable
+// lowering keeps haystack, needle and searchText indexes interchangeable.
+// Same semantics as pdf-stack's stableLower.
+const stableLower = value => {
+    let out = ''
+    for (const ch of String(value)) {
+        const lower = ch.toLowerCase()
+        out += lower.length === ch.length ? lower : ch
+    }
+    return out
+}
 
 const clampText = (text, maxChars) => {
     const str = String(text || '')
@@ -48,6 +78,7 @@ export class EpubAiContext {
     #getCurrentSection
     #goTo
     #textCache = new Map()
+    #textCacheBytes = 0
     #tocCache = null
     #destroyed = false
 
@@ -81,11 +112,48 @@ export class EpubAiContext {
         return Math.max(0, Math.min(count - 1, Math.trunc(raw)))
     }
 
-    async #sectionText(index, signal = null) {
-        if (this.#destroyed || signal?.aborted) return ''
+    // All cached forms of a section live in a single entry, so dropping
+    // the entry evicts the original, collapsed and lowercased strings
+    // together; the byte accounting drops with it.
+    #dropCachedSection(index) {
+        const entry = this.#textCache.get(index)
+        if (!entry) return
+        this.#textCache.delete(index)
+        this.#textCacheBytes -= entry.bytes
+    }
+
+    #cacheSection(index, entry) {
+        this.#dropCachedSection(index)
+        // A single section larger than the whole budget is served to the
+        // caller but never retained: caching it would evict everything
+        // else and then itself.
+        if (entry.bytes > TEXT_CACHE_MAX_BYTES) return
+        this.#textCache.set(index, entry)
+        this.#textCacheBytes += entry.bytes
+        // Map order is insertion order and hits re-insert (see
+        // #sectionEntry), so the front of the Map is least recently used.
+        // The just-stored entry is newest and is evicted last; the loop
+        // terminates once it is the only entry left, since its bytes are
+        // within budget (checked above) and one entry is under the cap.
+        while (this.#textCache.size > TEXT_CACHE_MAX_ENTRIES
+            || this.#textCacheBytes > TEXT_CACHE_MAX_BYTES) {
+            const oldest = this.#textCache.keys().next().value
+            if (oldest === undefined || oldest === index) break
+            this.#dropCachedSection(oldest)
+        }
+    }
+
+    async #sectionEntry(index, signal = null) {
+        if (this.#destroyed || signal?.aborted) return emptyEntry()
         const sections = this.#sections()
-        if (!Number.isInteger(index) || index < 0 || index >= sections.length) return ''
-        if (this.#textCache.has(index)) return this.#textCache.get(index)
+        if (!Number.isInteger(index) || index < 0 || index >= sections.length) return emptyEntry()
+        const cached = this.#textCache.get(index)
+        if (cached) {
+            // Refresh recency so eviction drops least recently used first.
+            this.#textCache.delete(index)
+            this.#textCache.set(index, cached)
+            return cached
+        }
         let text = ''
         try {
             const doc = await sections[index].createDocument()
@@ -95,8 +163,27 @@ export class EpubAiContext {
         } catch {
             text = ''
         }
-        if (!this.#destroyed && !signal?.aborted) this.#textCache.set(index, text)
-        return text
+        // The whitespace-collapsed and length-stably lowercased forms are
+        // built exactly once, here, alongside the original text;
+        // searchText() reuses them instead of re-normalizing and
+        // re-lowercasing every section on every query. Empty sections
+        // (including createDocument failures) are not cached: they carry
+        // no search value, would
+        // occupy LRU slots, and a later read retries createDocument.
+        const searchText = text.replace(/\s+/g, ' ')
+        const searchLower = stableLower(searchText)
+        const entry = {
+            text,
+            searchText,
+            searchLower,
+            bytes: 2 * (text.length + searchText.length + searchLower.length),
+        }
+        if (!this.#destroyed && !signal?.aborted && text) this.#cacheSection(index, entry)
+        return entry
+    }
+
+    async #sectionText(index, signal = null) {
+        return (await this.#sectionEntry(index, signal)).text
     }
 
     /** Text for a zero-based spine section. */
@@ -173,28 +260,36 @@ export class EpubAiContext {
         const sections = this.#sections()
         const maxHits = Math.max(0, Math.trunc(Number(options?.limit) || 10))
         if (!q || !sections.length || !maxHits || this.#destroyed || options?.signal?.aborted) return []
-        const needle = q.toLocaleLowerCase()
+        const needle = stableLower(q)
         const results = []
+        let sinceYield = 0
         for (let index = 0; index < sections.length; index++) {
             if (this.#destroyed || options?.signal?.aborted || results.length >= maxHits) break
-            const text = await this.#sectionText(index, options?.signal || null)
-            if (!text) continue
-            const normalized = text.replace(/\s+/g, ' ')
-            const haystack = normalized.toLocaleLowerCase()
-            let from = 0
-            while (results.length < maxHits) {
-                const at = haystack.indexOf(needle, from)
-                if (at < 0) break
-                results.push({
-                    page: index,
-                    pageNumber: index + 1,
-                    text: normalized.slice(at, at + q.length),
-                    excerpt: excerptAround(normalized, at, q.length),
-                })
-                from = at + Math.max(1, q.length)
+            const entry = await this.#sectionEntry(index, options?.signal || null)
+            const normalized = entry.searchText
+            const haystack = entry.searchLower
+            if (normalized) {
+                let from = 0
+                while (results.length < maxHits) {
+                    const at = haystack.indexOf(needle, from)
+                    if (at < 0) break
+                    results.push({
+                        page: index,
+                        pageNumber: index + 1,
+                        text: normalized.slice(at, at + q.length),
+                        excerpt: excerptAround(normalized, at, q.length),
+                    })
+                    from = at + Math.max(1, q.length)
+                }
             }
-            // Keep the reader responsive on large EPUBs.
-            await new Promise(resolve => setTimeout(resolve, 0))
+            // Keep the reader responsive on large EPUBs: yield a macrotask
+            // every SEARCH_YIELD_EVERY sections, as pdf-stack does between
+            // pages. Empty sections count toward the cadence too (the
+            // previous `continue` on empty text skipped the yield).
+            if (++sinceYield >= SEARCH_YIELD_EVERY) {
+                sinceYield = 0
+                await new Promise(resolve => setTimeout(resolve, 0))
+            }
         }
         return results
     }
@@ -210,6 +305,7 @@ export class EpubAiContext {
     destroy() {
         this.#destroyed = true
         this.#textCache.clear()
+        this.#textCacheBytes = 0
         this.#tocCache = null
     }
 }

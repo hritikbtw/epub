@@ -28,11 +28,15 @@ export class Overlayer {
         this.#map.delete(key)
     }
     redraw() {
-        for (const obj of this.#map.values()) {
-            const { range, draw, options, element } = obj
-            this.#svg.removeChild(element)
-            const rects = range.getClientRects()
-            const el = draw(rects, options)
+        // Two-phase: collect every rect first, then write to the DOM.
+        // Interleaving remove/append writes with getClientRects() reads
+        // forced a synchronous layout recalc per annotation.
+        const entries = []
+        for (const obj of this.#map.values())
+            entries.push([obj, obj.range.getClientRects()])
+        for (const [obj, rects] of entries) {
+            this.#svg.removeChild(obj.element)
+            const el = obj.draw(rects, obj.options)
             this.#svg.append(el)
             obj.element = el
             obj.rects = rects

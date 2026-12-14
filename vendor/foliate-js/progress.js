@@ -15,13 +15,45 @@ const flatten = items => items
         : item)
     .flat()
 
+// run `fn` over `items` with bounded concurrency, preserving input
+// order in the results. A rejected item yields null instead of
+// rejecting the whole batch: one bad destination must not discard
+// all other TOC resolutions. Structural failures outside `fn`
+// (e.g. malformed toc/ids) still propagate to the caller.
+const mapBounded = async (items, limit, fn) => {
+    const results = new Array(items.length)
+    let cursor = 0
+    const workers = Array.from(
+        { length: Math.min(limit, items.length) },
+        async () => {
+            while (cursor < items.length) {
+                const i = cursor++
+                try { results[i] = await fn(items[i], i) }
+                catch (e) { console.warn(e); results[i] = null }
+            }
+        })
+    await Promise.all(workers)
+    return results
+}
+
 export class TOCProgress {
     async init({ toc, ids, splitHref, getFragment }) {
         assignIDs(toc)
         const items = flatten(toc)
+        // Resolve destinations with bounded concurrency, memoized by href:
+        // many TOC/pageList entries share a destination, and async
+        // resolvers (PDF) previously paid one serial lookup per entry.
+        // Results are consumed below in flattened order, so grouping is
+        // identical regardless of completion order.
+        const uniqueHrefs = [...new Set(items.map(item => item?.href))]
+        // per-item failures come back null and are consumed as [] below
+        // (grouped under an undefined id, like a null href); all other
+        // destinations still resolve
+        const splits = await mapBounded(uniqueHrefs, 8, href => splitHref(href))
+        const resolved = new Map(uniqueHrefs.map((href, i) => [href, splits[i]]))
         const grouped = new Map()
         for (const [i, item] of items.entries()) {
-            const [id, fragment] = await splitHref(item?.href) ?? []
+            const [id, fragment] = resolved.get(item?.href) ?? []
             const value = { fragment, item }
             if (grouped.has(id)) grouped.get(id).items.push(value)
             else grouped.set(id, { prev: items[i - 1], items: [value] })

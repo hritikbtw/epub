@@ -215,6 +215,7 @@ export class View extends HTMLElement {
     #sectionProgress
     #tocProgress
     #pageProgress
+    #progressReady
     #searchResults = new Map()
     #searchDraw
     #searchDrawOptions
@@ -236,19 +237,12 @@ export class View extends HTMLElement {
         || book.isDirectory) book = await makeBook(book)
         this.book = book
         this.language = languageInfo(book.metadata?.language)
+        // clear deferred progress from any previous book; re-set below
+        // only for books with TOC resolution (see after renderer open)
+        this.#progressReady = null
 
-        if (book.splitTOCHref && book.getTOCFragment) {
-            const ids = book.sections.map(s => s.id)
+        if (book.splitTOCHref && book.getTOCFragment)
             this.#sectionProgress = new SectionProgress(book.sections, 1500, 1600)
-            const splitHref = book.splitTOCHref.bind(book)
-            const getFragment = book.getTOCFragment.bind(book)
-            this.#tocProgress = new TOCProgress()
-            await this.#tocProgress.init({
-                toc: book.toc ?? [], ids, splitHref, getFragment })
-            this.#pageProgress = new TOCProgress()
-            await this.#pageProgress.init({
-                toc: book.pageList ?? [], ids, splitHref, getFragment })
-        }
 
         this.isFixedLayout = this.book.rendition?.layout === 'pre-paginated'
         if (this.isFixedLayout) {
@@ -266,6 +260,48 @@ export class View extends HTMLElement {
         this.renderer.open(book)
         this.#root.append(this.renderer)
 
+        if (book.splitTOCHref && book.getTOCFragment) {
+            // Deferred until after renderer creation/open above: TOC/page
+            // destination resolution must not gate the renderer. It is
+            // bounded-parallel + memoized in TOCProgress.init, and for
+            // EPUB/FB2/MOBI/comic books splitTOCHref is synchronous, so it
+            // settles long before the first section load finishes; the
+            // async case is PDF, whose surfaces report progress repeatedly
+            // via getProgressOf() and tolerate a transient miss. A relocate
+            // that raced readiness gets refreshed once ready (below).
+            const ids = book.sections.map(s => s.id)
+            const splitHref = book.splitTOCHref.bind(book)
+            const getFragment = book.getTOCFragment.bind(book)
+            this.#tocProgress = new TOCProgress()
+            // skip pageList init when absent/empty: #pageProgress staying
+            // null yields an undefined pageItem (callers already use
+            // optional access), without building an empty progress map
+            this.#pageProgress = book.pageList?.length ? new TOCProgress() : null
+            const tocProgress = this.#tocProgress
+            const pageProgress = this.#pageProgress
+            const ready = Promise.all([
+                tocProgress.init({
+                    toc: book.toc ?? [], ids, splitHref, getFragment }),
+                ...(pageProgress ? [pageProgress.init({
+                    toc: book.pageList, ids, splitHref, getFragment })] : []),
+            ])
+            this.#progressReady = ready
+            ready.then(() => {
+                try {
+                    // closed/reopened for another book meanwhile: drop it
+                    if (this.book !== book || this.#tocProgress !== tocProgress
+                        || this.#pageProgress !== pageProgress) return
+                    const loc = this.lastLocation
+                    if (!loc || typeof loc.index !== 'number') return
+                    const tocItem = tocProgress.getProgress(loc.index, loc.range)
+                    const pageItem = pageProgress?.getProgress(loc.index, loc.range)
+                    if (tocItem === loc.tocItem && pageItem === loc.pageItem) return
+                    this.lastLocation = { ...loc, tocItem, pageItem }
+                    this.#emit('relocate', this.lastLocation)
+                } catch (e) { console.error(e) }
+            }, e => console.error(e))
+        }
+
         if (book.sections.some(section => section.mediaOverlay)) {
             const activeClass = book.media.activeClass
             const playbackActiveClass = book.media.playbackActiveClass
@@ -275,8 +311,10 @@ export class View extends HTMLElement {
                 const resolved = this.resolveNavigation(e.detail.text)
                 this.renderer.goTo(resolved)
                     .then(() => {
-                        const { doc } = this.renderer.getContents()
-                            .find(x => x.index = resolved.index)
+                        const contents = this.renderer.getContents()
+                            .find(x => x.index === resolved.index)
+                        if (!contents?.doc) return
+                        const { doc } = contents
                         const el = resolved.anchor(doc)
                         el.classList.add(activeClass)
                         if (playbackActiveClass) el.ownerDocument
@@ -300,6 +338,7 @@ export class View extends HTMLElement {
         this.#sectionProgress = null
         this.#tocProgress = null
         this.#pageProgress = null
+        this.#progressReady = null
         this.#searchResults = new Map()
         this.lastLocation = null
         this.history.clear()
@@ -505,6 +544,8 @@ export class View extends HTMLElement {
     }
     async getTOCItemOf(target) {
         try {
+            // progress init is deferred past renderer creation (see open)
+            await this.#progressReady
             const { index, anchor } = await this.resolveNavigation(target)
             const doc = await this.book.sections[index].createDocument()
             const frag = anchor(doc)
