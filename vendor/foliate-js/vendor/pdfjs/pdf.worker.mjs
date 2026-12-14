@@ -19908,7 +19908,7 @@ class CFFParser {
           }
         }
         if (stackSize < validationCommand.min) {
-          warn("Not enough parameters for " + validationCommand.id + "; actual: " + stackSize + ", expected: " + validationCommand.min);
+          /* Folio: warn dropped - some Type1 fonts emit this per glyph (10k+ console warns, seconds of log overhead); validation/return semantics unchanged. */;
           if (stackSize === 0) {
             data[j - 1] = 14;
             return true;
