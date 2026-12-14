@@ -103,6 +103,7 @@ class FolioApp {
         if (!('serviceWorker' in navigator)) return
         if (!/^https?:$/.test(location.protocol)) return
         navigator.serviceWorker.register(new URL('../sw.js', import.meta.url))
+            .then(reg => { try { reg.update?.()?.catch?.(() => {}) } catch { /* ignore */ } })
             .catch(() => {})
     }
 

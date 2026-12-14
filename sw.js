@@ -5,7 +5,7 @@
    offline fallback to the cached shell. Cross-origin requests (AI
    endpoints, lookup APIs) and Range requests are never intercepted. */
 
-const CACHE_VERSION = 'folio-static-v16'
+const CACHE_VERSION = 'folio-static-v17'
 
 const CORE = [
     './',
@@ -106,14 +106,21 @@ self.addEventListener('fetch', event => {
         return
     }
 
+    // Network-first with cache fallback: online clients always get the
+    // current deploy (no stale module window after an update), offline
+    // clients are served from the precached/runtime cache.
     event.respondWith((async () => {
         const cache = await caches.open(CACHE_VERSION)
-        const cached = await cache.match(request)
-        if (cached) return cached
-        const response = await fetch(request)
-        if (response.ok && response.type === 'basic') {
-            cache.put(request, response.clone())
+        try {
+            const response = await fetch(request)
+            if (response.ok && response.type === 'basic') {
+                cache.put(request, response.clone())
+            }
+            return response
+        } catch {
+            const cached = await cache.match(request)
+            if (cached) return cached
+            return Response.error()
         }
-        return response
     })())
 })
