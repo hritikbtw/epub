@@ -5,19 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="theme-color" content="#FFFFFF">
     <meta name="description" content="Folio — Browser e-book reader.">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self' blob:; script-src 'self'; style-src 'self' blob: 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' blob: data: https://fonts.gstatic.com; img-src 'self' blob: data:; connect-src 'self' blob: data: *; frame-src blob: data:; object-src blob: data:; form-action 'none';">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' blob:; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' blob: 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' blob: data: https://fonts.gstatic.com; img-src 'self' blob: data:; connect-src 'self' blob: data: *; frame-src blob: data:; object-src blob: data:; form-action 'none';">
     <title>Folio</title>
     <link rel="icon" type="image/svg+xml" href="./favicon.svg">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400..600;1,400..600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Literata:ital,opsz,wght@0,7..72,400..600;1,7..72,400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400..600&display=swap" rel="stylesheet">
+    <link rel="manifest" href="./manifest.webmanifest">
+    <!-- Self-hosted fonts: offline-capable, no external requests. The
+         Temml and PDF layer stylesheets are injected lazily by the
+         AI markdown loader / PdfPageStack when first needed, instead of
+         blocking first paint for every visit. -->
+    <link rel="stylesheet" href="./vendor/fonts/fonts.css">
     <link rel="stylesheet" href="./styles.css">
-    <!-- Local MathML styles for Temml. The font is vendored beside it. -->
-    <link rel="stylesheet" href="./vendor/temml/Temml-Local.css">
-    <!-- Vendored PDF.js layer styles for the main-DOM PdfPageStack.
-         Scoped to .textLayer/.annotationLayer, so EPUBs are unaffected. -->
-    <link rel="stylesheet" href="./vendor/foliate-js/vendor/pdfjs/text_layer_builder.css">
-    <link rel="stylesheet" href="./vendor/foliate-js/vendor/pdfjs/annotation_layer_builder.css">
 </head>
 <body>
 <!-- Icons: Lucide v1.89.0 (lucide.dev), ISC license -->

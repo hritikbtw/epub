@@ -196,7 +196,10 @@ export const applyAppTheme = themeId => {
     return theme
 }
 
-const GOOGLE_FONTS_IMPORT = `@import url('https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400..600;1,400..600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Literata:ital,opsz,wght@0,7..72,400..600;1,7..72,400..600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400..600&display=swap');`
+// Local self-hosted fonts (vendor/fonts/fonts.css): works offline and
+// through the service worker; the browser only downloads the faces the
+// book actually renders. Absolute URL because book documents are blob:s.
+const GOOGLE_FONTS_IMPORT = `@import url('${new URL('../vendor/fonts/fonts.css', import.meta.url).href}');`
 
 export const buildBookCSS = settings => {
     const theme = THEMES[settings.theme] || THEMES.light

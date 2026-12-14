@@ -206,6 +206,15 @@ export const ensureMarkdown = () => {
         try {
             const markdownUrl = new URL('../../vendor/markdown-it/markdown-it.min.js', import.meta.url).href
             const temmlUrl = new URL('../../vendor/temml/temml.min.js', import.meta.url).href
+            // Temml's stylesheet lives with its bundle; inject it only
+            // now instead of blocking every first paint with it.
+            if (!document.getElementById('temml-css')) {
+                const css = document.createElement('link')
+                css.id = 'temml-css'
+                css.rel = 'stylesheet'
+                css.href = new URL('../../vendor/temml/Temml-Local.css', import.meta.url).href
+                document.head.append(css)
+            }
             await Promise.all([
                 loadClassicScript(markdownUrl),
                 loadClassicScript(temmlUrl),

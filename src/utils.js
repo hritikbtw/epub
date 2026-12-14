@@ -23,6 +23,15 @@ export const formatContributor = contributor => {
     return formatOneContributor(contributor)
 }
 
+// PDF locator: { v:1, kind:'pdf', page (0-based), y (0..1), textOffset? }.
+// Kept here (not pdf-stack.js) so the reader can use it without statically
+// importing the whole PDF surface on every cold load.
+export const isPdfLocator = loc =>
+    !!loc && typeof loc === 'object' && loc.kind === 'pdf'
+    && Number.isInteger(loc.page) && loc.page >= 0
+
+export const pdfLocatorPage = loc => (isPdfLocator(loc) ? loc.page : null)
+
 export const formatBytes = bytes => {
     if (!bytes || bytes < 0) return '0 B'
     const units = ['B', 'KB', 'MB', 'GB']

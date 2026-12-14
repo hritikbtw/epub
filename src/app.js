@@ -1,8 +1,16 @@
-import { makeBook } from '../vendor/foliate-js/view.js'
+// foliate view.js (makeBook) is deliberately NOT imported statically
+// here: #extractMetadata lazy-imports it, keeping app.js's own static
+// graph free of the foliate viewer until an import actually happens.
 import { loadSettings, applyAppTheme, saveSettings, THEMES } from './themes.js'
 import { getAllBooks, getBook, saveBook, deleteBook } from './db.js'
+// Namespace handle so the meta-only existence check can degrade to
+// getBook if db.js ever lacks getBookMeta (a missing named import
+// would fail module instantiation outright, this cannot).
+import * as dbModule from './db.js'
 import { LibraryView } from './library.js'
-import { ReaderController } from './reader.js'
+// ReaderController is deliberately NOT statically imported: it pulls
+// in reader.js + the foliate viewer, which library-only visits never
+// need. #ensureReader() dynamic-imports it on first book open.
 import {
     fingerprintFile, formatLanguageMap, formatContributor, getFormatBadge,
 } from './utils.js'
@@ -12,8 +20,11 @@ const THEME_ORDER = ['light', 'stone', 'sage', 'nord', 'charcoal', 'obsidian', '
 class FolioApp {
     settings
     library
-    reader
+    reader = null
     #dragDepth = 0
+    #readerPromise = null
+    #readerCSSPromise = null
+    #openingPromise = null
 
     constructor() {
         this.settings = loadSettings()
@@ -25,14 +36,109 @@ class FolioApp {
             onBrowseFiles: () => document.getElementById('file-input')?.click(),
         })
 
-        this.reader = new ReaderController(this.settings, {
-            onCloseReader: () => this.showLibrary(),
-            onToast: msg => this.toast(msg),
-            onOpenModal: id => this.openModal(id),
-        })
-
         this.#bindGlobalUI()
+        this.#registerOffline()
         this.#boot()
+    }
+
+    // Lazily construct the reader on first open (see header note).
+    // The constructor callbacks only fire on user actions, so building
+    // it on demand changes no observable behaviour after that point.
+    async #ensureReader() {
+        if (this.reader) return this.reader
+        this.#readerPromise ??= import('./reader.js')
+            .then(({ ReaderController }) => {
+                this.reader = new ReaderController(this.settings, {
+                    onCloseReader: () => this.showLibrary(),
+                    onToast: msg => this.toast(msg),
+                    onOpenModal: id => this.openModal(id),
+                })
+                // window.folioApp is this same instance (assigned below
+                // at module init); keep its .reader in sync for any
+                // external/debugging consumers.
+                if (window.folioApp) window.folioApp.reader = this.reader
+                return this.reader
+            })
+            .catch(err => {
+                this.#readerPromise = null
+                throw err
+            })
+        return this.#readerPromise
+    }
+
+    // Inject src/reader.css once, after styles.css (it was split out of
+    // styles.css so the library does not pay for reader styles up
+    // front). Resolves on load/error, and after 300ms regardless, so a
+    // slow stylesheet can never hang opening a book; if it does land
+    // late the link still applies when it arrives. On error the cached
+    // promise is reset (and the dead link removed) so the next open
+    // retries the injection instead of reusing a failed stylesheet.
+    #loadReaderCSS() {
+        this.#readerCSSPromise ??= new Promise(resolve => {
+            const link = document.createElement('link')
+            link.rel = 'stylesheet'
+            link.href = new URL('./reader.css', import.meta.url).href
+            const done = () => resolve()
+            const fail = () => {
+                this.#readerCSSPromise = null
+                link.remove()
+                resolve()
+            }
+            link.addEventListener('load', done, { once: true })
+            link.addEventListener('error', fail, { once: true })
+            document.head.append(link)
+            setTimeout(done, 300)
+        })
+        return this.#readerCSSPromise
+    }
+
+    // Offline support: persistent storage (so the IndexedDB library is
+    // not evicted under storage pressure) + the static service worker.
+    #registerOffline() {
+        try { navigator.storage?.persist?.().catch(() => {}) } catch { /* ignore */ }
+        if (!('serviceWorker' in navigator)) return
+        if (!/^https?:$/.test(location.protocol)) return
+        navigator.serviceWorker.register(new URL('../sw.js', import.meta.url))
+            .catch(() => {})
+    }
+
+    // Warm the heavy engines during idle time after the library paints,
+    // so the first PDF/EPUB open does not pay module parse + worker
+    // startup inline. Only warms what the library actually contains.
+    #warmEngines(books) {
+        const idle = window.requestIdleCallback
+            ? fn => window.requestIdleCallback(fn, { timeout: 4000 })
+            : fn => setTimeout(fn, 2000)
+        idle(async () => {
+            // Already reading something: do not compete with it.
+            if (!document.getElementById('reader-view')?.hidden) return
+            const hasPdf = (books || []).some(b =>
+                b.format === 'PDF' || (b.fileName || '').toLowerCase().endsWith('.pdf'))
+            const hasEpub = (books || []).some(b => b.format !== 'PDF')
+            if (hasPdf) {
+                // PDFium (now backing foliate's pdf.js): spawn+init its
+                // worker and fetch the WASM during idle time so the
+                // first PDF open does not pay worker startup + WASM
+                // compile inline. Dynamic and guarded: if
+                // src/pdfium-client.js or its warmPdfiumWorker export
+                // is absent, foliate's pdf.js import below still
+                // warms the engine alone. Failures are non-fatal:
+                // the first open retries on demand.
+                try {
+                    const { warmPdfiumWorker } = await import('./pdfium-client.js')
+                    await warmPdfiumWorker?.()
+                } catch { /* warmed on demand instead */ }
+                try {
+                    await import('../vendor/foliate-js/pdf.js')
+                } catch { /* warmed on demand instead */ }
+            }
+            try {
+                if (hasEpub) {
+                    await import('../vendor/foliate-js/epub.js')
+                    await import('../vendor/foliate-js/paginator.js')
+                }
+            } catch { /* warmed on demand instead */ }
+        })
     }
 
     #bindGlobalUI() {
@@ -50,7 +156,17 @@ class FolioApp {
         document.getElementById('lib-theme-btn')?.addEventListener('click', () => {
             const idx = THEME_ORDER.indexOf(this.settings.theme)
             const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length]
-            this.reader.updateSettings({ theme: next })
+            if (this.reader) {
+                // updateSettings mutates the shared settings object,
+                // saves, applies the theme, and syncs reader UI.
+                this.reader.updateSettings({ theme: next })
+            } else {
+                // Reader not constructed yet (library theme button must
+                // work pre-construction): mirror updateSettings' core.
+                this.settings.theme = next
+                applyAppTheme(next)
+                saveSettings(this.settings)
+            }
             this.toast(`Theme: ${THEMES[next].name}`)
         })
 
@@ -102,7 +218,25 @@ class FolioApp {
     }
 
     async #boot() {
-        await this.refreshLibrary()
+        // A blocked-DB rejection here must not surface as an unhandled
+        // rejection + blank shelf: toast, retry once after a delay
+        // (blocked opens usually clear), and if still failing leave
+        // the empty library as-is without throwing.
+        let books = null
+        try {
+            books = await this.refreshLibrary()
+        } catch (err) {
+            console.error('Failed to load library:', err)
+            this.toast('Could not load library')
+            await new Promise(r => setTimeout(r, 800))
+            try {
+                books = await this.refreshLibrary()
+            } catch (retryErr) {
+                console.error('Failed to load library (retry):', retryErr)
+            }
+        }
+        // Only warm engines after a successful refresh.
+        if (books) this.#warmEngines(books)
 
         const params = new URLSearchParams(location.search)
         const url = params.get('url')
@@ -119,9 +253,47 @@ class FolioApp {
     async refreshLibrary() {
         const books = await getAllBooks()
         this.library.render(books)
+        return books
     }
 
+    // Downscale a cover to a shelf thumbnail (max 340px wide JPEG,
+    // typically 20-50KB instead of the original/PDF-render PNG) so the
+    // IndexedDB library does not store full-size cover blobs per book.
+    // Any failure (undecodable blob, no canvas) falls back to the
+    // original cover untouched.
+    async #thumbnailCover(cover) {
+        if (!(cover instanceof Blob) || !cover.size) return cover
+        let bitmap = null
+        try {
+            bitmap = await createImageBitmap(cover)
+            if (!bitmap.width || bitmap.width <= 340) return cover
+            const canvas = document.createElement('canvas')
+            canvas.width = 340
+            canvas.height = Math.max(1, Math.round(bitmap.height * 340 / bitmap.width))
+            const ctx = canvas.getContext('2d')
+            if (!ctx) return cover
+            // JPEG has no alpha; paint opaque first so transparent
+            // PNG covers do not turn black.
+            ctx.fillStyle = '#fff'
+            ctx.fillRect(0, 0, canvas.width, canvas.height)
+            ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+            const thumb = await new Promise(resolve =>
+                canvas.toBlob(resolve, 'image/jpeg', 0.82))
+            return thumb?.size ? thumb : cover
+        } catch {
+            return cover
+        } finally {
+            try { bitmap?.close?.() } catch { /* already released */ }
+        }
+    }
+
+    // Returns the metadata AND the live foliate book. Ownership passes
+    // to the caller: importFiles either hands the book straight to the
+    // reader for an immediate openFirst open (sparing a second makeBook
+    // of the same file), or destroy()s it right away. On extraction
+    // failure the book is destroyed here and the error rethrown.
     async #extractMetadata(file) {
+        const { makeBook } = await import('../vendor/foliate-js/view.js')
         const book = await makeBook(file)
         try {
             const meta = book.metadata || {}
@@ -132,31 +304,50 @@ class FolioApp {
             const language = Array.isArray(meta.language) ? meta.language[0] : (meta.language || '')
             const description = formatLanguageMap(meta.description)
             let cover = null
-            try {
-                const c = await book.getCover?.()
-                if (c instanceof Blob && c.size > 0) cover = c
-            } catch {
-                // ignore missing cover
+            // PDFs: do NOT render a cover here. getCover() rasterizes
+            // page 1 in a throwaway worker, which for some files pays
+            // seconds of broken-Type1 font compilation (measured ~10s
+            // on a CVPR paper whose watermark fonts pdf.js compiles
+            // pathologically) just for a thumbnail, then the open pays
+            // it again in its own worker. The reader captures the cover
+            // from the already-rendered page-1 canvas on first open.
+            if (!book.isPDF) {
+                try {
+                    const c = await book.getCover?.()
+                    if (c instanceof Blob && c.size > 0) cover = await this.#thumbnailCover(c)
+                } catch {
+                    // ignore missing cover
+                }
             }
-            return { title, author, publisher, language, description, cover }
-        } finally {
-            book.destroy?.()
+            return { title, author, publisher, language, description, cover, book }
+        } catch (err) {
+            try { book.destroy?.() } catch { /* already destroyed */ }
+            throw err
         }
     }
 
     async importFiles(files, openFirst = false) {
         let firstRecord = null
+        // The import-time book for firstRecord, kept alive only when it
+        // will be opened immediately below; every other extracted book
+        // is destroyed as soon as its metadata is taken.
+        let firstBook = null
         let importedCount = 0
 
         for (const file of files) {
+            let pendingBook = null
             try {
                 const id = await fingerprintFile(file)
-                const existing = await getBook(id)
+                // Existence check only: prefer the meta-only read so a
+                // duplicate import does not clone the stored file blob.
+                const fetchMeta = dbModule.getBookMeta ?? getBook
+                const existing = await fetchMeta(id)
                 if (existing) {
                     if (!firstRecord) firstRecord = existing
                     continue
                 }
                 const meta = await this.#extractMetadata(file)
+                pendingBook = meta.book
                 const record = {
                     id,
                     title: meta.title,
@@ -177,14 +368,31 @@ class FolioApp {
                 }
                 await saveBook(record)
                 importedCount++
-                if (!firstRecord) firstRecord = record
+                if (!firstRecord) {
+                    firstRecord = record
+                    if (openFirst) {
+                        // Hand the still-live book to the first open so
+                        // reader.open skips a second makeBook(file).
+                        firstBook = pendingBook
+                        pendingBook = null
+                    }
+                }
             } catch (err) {
                 console.error(`Failed to import ${file.name}:`, err)
                 this.toast(`Unsupported or unreadable file: ${file.name}`)
+            } finally {
+                if (pendingBook) {
+                    try { pendingBook.destroy?.() } catch { /* already destroyed */ }
+                }
             }
         }
 
-        await this.refreshLibrary()
+        const willOpen = openFirst && !!firstRecord
+        // When opening immediately the shelf render is wasted work (the
+        // library view is about to hide); showLibrary() refreshes the
+        // shelf when the reader closes, and openBookRecord's error path
+        // also lands there, so nothing can render stale.
+        if (!willOpen) await this.refreshLibrary()
 
         if (importedCount > 1) {
             this.toast(`Added ${importedCount} books`)
@@ -192,8 +400,23 @@ class FolioApp {
             this.toast(`Added "${firstRecord.title}"`)
         }
 
-        if (openFirst && firstRecord) {
-            await this.openBookRecord(firstRecord)
+        if (willOpen) {
+            const book = firstBook
+            firstBook = null
+            // A duplicate-import firstRecord may be meta-only (no file
+            // blob); reader.open needs record.file when no live book
+            // was supplied, so load the merged record in that case.
+            if (!book && firstRecord && !firstRecord.file) {
+                firstRecord = (await getBook(firstRecord.id)) || firstRecord
+            }
+            // openBookRecord owns the book from here: it destroys the
+            // book if the open never reaches reader.open, and
+            // reader.open destroys it on its own pre-open failures (on
+            // success it serves the open view / session cache).
+            await this.openBookRecord(firstRecord, book)
+        } else if (firstBook) {
+            try { firstBook.destroy?.() } catch { /* already destroyed */ }
+            firstBook = null
         }
     }
 
@@ -217,21 +440,79 @@ class FolioApp {
         await this.openBookRecord(record)
     }
 
-    async openBookRecord(record) {
-        document.getElementById('library-view').hidden = true
-        document.getElementById('reader-view').hidden = false
+    // Concurrent-open guard: while an open is pending, further calls
+    // return the SAME pending promise (first open wins; a racing
+    // second book does not replace it). Callers that threaded a live
+    // book into a losing call get it destroyed here, since it will
+    // never be handed off. Double-clicks on library cards and
+    // import-open racing a click are the expected triggers.
+    openBookRecord(record, book = null) {
+        if (this.#openingPromise) {
+            if (book) {
+                try { book.destroy?.() } catch { /* already destroyed */ }
+            }
+            return this.#openingPromise
+        }
+        const pending = this.#doOpenBookRecord(record, book)
+        this.#openingPromise = pending
+        const clear = () => {
+            if (this.#openingPromise === pending) this.#openingPromise = null
+        }
+        pending.then(clear, clear)
+        return pending
+    }
+
+    async #doOpenBookRecord(record, book = null) {
+        const libraryView = document.getElementById('library-view')
+        // Block library interaction while the (first) open loads;
+        // cleared in finally on both success and error paths.
+        libraryView?.setAttribute('aria-busy', 'true')
+        libraryView?.setAttribute('inert', '')
+        // Ownership of a threaded live book transfers at the
+        // reader.open call below; until then a failure must destroy
+        // it here so importFiles' makeBook result cannot leak.
+        let handedOff = false
         try {
-            await this.reader.open(record)
+            // Reader CSS + controller load before unhiding, so the
+            // reader normally paints styled. The CSS wait is capped
+            // at 300ms inside #loadReaderCSS: a slow or failed
+            // stylesheet may briefly paint unstyled rather than hang
+            // the open (the link still applies when/if it arrives).
+            const [reader] = await Promise.all([this.#ensureReader(), this.#loadReaderCSS()])
+            // Re-check existence after the load await: the book may
+            // have been deleted mid-open, and opening it now would
+            // resurrect/re-cache a removed record.
+            if (record?.id) {
+                const fetchMeta = dbModule.getBookMeta ?? getBook
+                if (!await fetchMeta(record.id)) {
+                    if (book) {
+                        try { book.destroy?.() } catch { /* already destroyed */ }
+                    }
+                    this.toast('Book not found')
+                    await this.showLibrary()
+                    return
+                }
+            }
+            document.getElementById('library-view').hidden = true
+            document.getElementById('reader-view').hidden = false
+            handedOff = true
+            await reader.open(record, book)
         } catch (err) {
+            if (!handedOff && book) {
+                try { book.destroy?.() } catch { /* already destroyed */ }
+            }
             console.error('Failed to open book:', err)
             this.toast('Could not render this book')
             await this.showLibrary()
+        } finally {
+            libraryView?.removeAttribute('aria-busy')
+            libraryView?.removeAttribute('inert')
         }
     }
 
     async showLibrary() {
         try {
-            this.reader.close()
+            this.reader?.close()
         } catch (err) {
             console.error('Failed to close reader:', err)
         }
@@ -241,10 +522,16 @@ class FolioApp {
     }
 
     async removeBook(id) {
-        const record = await getBook(id)
+        // Meta-only read: only the title is needed for the confirm
+        // prompt, so do not clone the merged file blob.
+        const fetchMeta = dbModule.getBookMeta ?? getBook
+        const record = await fetchMeta(id)
         if (!record) return
         if (!confirm(`Remove "${record.title}"?`)) return
         await deleteBook(id)
+        // Drop any session-cached book object for the deleted record so
+        // it cannot be resurrected by a later open of a re-import.
+        this.reader?.invalidateCachedBook?.(id)
         await this.refreshLibrary()
         this.toast(`Removed "${record.title}"`)
     }

@@ -1,0 +1,18 @@
+{
+    "name": "Folio",
+    "short_name": "Folio",
+    "description": "Browser-based epub/pdf reader.",
+    "start_url": "./",
+    "scope": "./",
+    "display": "standalone",
+    "background_color": "#FFFFFF",
+    "theme_color": "#FFFFFF",
+    "icons": [
+        {
+            "src": "favicon.svg",
+            "sizes": "any",
+            "type": "image/svg+xml",
+            "purpose": "any"
+        }
+    ]
+}

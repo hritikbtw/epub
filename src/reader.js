@@ -1,19 +1,19 @@
 import '../vendor/foliate-js/view.js'
 import { Overlayer } from '../vendor/foliate-js/overlayer.js'
 import { FootnoteHandler } from '../vendor/foliate-js/footnotes.js'
-import { ContinuousScroller } from './continuous-scroll.js'
-import { PdfPageStack, isPdfLocator, pdfLocatorPage } from './pdf-stack.js'
-import { AIPanel } from './ai/panel.js'
-import { EpubAiContext } from './ai/epub-context.js'
+// Surfaces (PdfPageStack / ContinuousScroller) and the AI panel are
+// dynamic-imported on first use: EPUB-only visits never pay for the PDF
+// stack or the AI subtree, and vice versa.
 import {
     THEMES, HIGHLIGHT_COLORS, FONTS, WIDTH_PRESETS,
     buildBookCSS, applyAppTheme, saveSettings,
 } from './themes.js'
 import {
-    getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress,
+    getAnnotations, saveAnnotation, deleteAnnotation, updateBookProgress, updateBookCover,
 } from './db.js'
 import {
     escapeHtml, debounce, uid, formatBytes, exportNotesMarkdown, stripHtmlTags,
+    isPdfLocator, pdfLocatorPage,
 } from './utils.js'
 
 const percentFmt = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 0 })
@@ -62,9 +62,43 @@ export class ReaderController {
     #searchToken = 0
     #tocAnchors = new Map()
     #tocFlat = []
+    #tocRenderToken = 0
+    #tocEnrichQueue = []
+    #tocCurrentHref = null
+    // 1-entry session cache of the last opened foliate book, keyed by
+    // book id. foliate-view.close() destroys the renderer only, never
+    // the book, so a closed book can be handed to the next view.open()
+    // (which accepts a book object and skips makeBook). At most one
+    // book stays alive this way: stashing/evicting destroys the
+    // previous entry (incl. the PDF worker behind a PDF book).
+    #bookCache = null
+    // Monotonic open generation, bumped by open() and close(). Async
+    // open steps capture it and bail when it no longer matches, so a
+    // superseded open cannot finish wiring (or assign segments for)
+    // a view that has already been replaced.
+    #openGen = 0
+    // True only between a successful open() tail and the next
+    // close(). close() may stash the book into #bookCache only then:
+    // a book from a failed or superseded open was never fully
+    // operational and must not poison the session cache.
+    #bookFullyOpen = false
+    // Books that failed mid-open and were already destroyed; close()
+    // must neither cache nor re-destroy them.
+    #deadBooks = new WeakSet()
+    // Books whose transformTarget already carries our 'data' listener;
+    // a cached book re-opened in a new view must not stack another.
+    #transformBoundBooks = new WeakSet()
     #segments = [] // [{ startFrac, endFrac, label, href, bookIndex }]
     #segmentsExact = []
     #chapters = []
+    // Segment DOM nodes/fills cached at build time, plus the last
+    // written width/class state per segment, so #updateProgressBars
+    // neither re-queries the DOM nor rewrites unchanged values on
+    // every relocate/drag event.
+    #segNodes = []
+    #segFills = []
+    #segBarState = []
+    #chapterMapAria = null
     #drawerOpen = false
     #activeTab = 'toc'
     #focusMode = false
@@ -87,6 +121,27 @@ export class ReaderController {
     #annotationAnchorRect = null
     #annotationAnchorRange = null
     #coverObjectUrl = null
+    // Static chrome elements consulted on scroll/relocate hot paths,
+    // resolved once here instead of getElementById per event. The
+    // elements are never replaced in the DOM (module scripts run
+    // after parsing), so caching them is safe.
+    #elReaderView = document.getElementById('reader-view')
+    #elAppearancePop = document.getElementById('appearance-popover')
+    #elSelectionPop = document.getElementById('selection-popover')
+    #elAnnotationPop = document.getElementById('annotation-popover')
+    #elLookupPop = document.getElementById('lookup-popover')
+    #elFootnoteCard = document.getElementById('footnote-card')
+    #elChapterMap = document.getElementById('chapter-map')
+    // Open flags mirroring the selection/annotation popovers, set in
+    // their show/open methods and cleared in hide. #onRelocate calls
+    // hide on every relocation; with the popover closed the flag lets
+    // hide early-return before any DOM lookup or write. (Every direct
+    // #activeSelection assignment is immediately followed by
+    // #showSelectionPopover, and #activeAnnotation is only set inside
+    // #openAnnotationPopover, so flag-off implies nothing to clean.)
+    #selectionPopOpen = false
+    #annotationPopOpen = false
+    #tocHighlightedEl = null
     #boundKeydown
     #boundDocClick
     #saveProgressDebounced
@@ -100,12 +155,53 @@ export class ReaderController {
 
         this.#initStaticUI()
         this.#initFootnotes()
-        this.aiPanel = new AIPanel({
-            getSurface: () => this.surface,
-            getBook: () => this.bookRecord,
-            onToast: msg => this.#callbacks.onToast(msg),
-            getOverlayAI: () => !!this.settings.overlayAI,
+        // The panel binds its own buttons when constructed; the reader
+        // owns the header button until then and constructs on first use.
+        document.getElementById('ai-open-btn')?.addEventListener('click', async () => {
+            const panel = await this.#ensureAiPanel()
+            panel?.toggleDock()
         })
+    }
+
+    #aiPanelPromise = null
+    #aiSyncedBook = null
+    #aiSyncedSurface = null
+
+    async #ensureAiPanel() {
+        if (this.aiPanel) return this.aiPanel
+        if (!this.#aiPanelPromise) {
+            this.#aiPanelPromise = import('./ai/panel.js').then(({ AIPanel }) => {
+                this.aiPanel = new AIPanel({
+                    getSurface: () => this.surface,
+                    getBook: () => this.bookRecord,
+                    onToast: msg => this.#callbacks.onToast(msg),
+                    getOverlayAI: () => !!this.settings.overlayAI,
+                    bindOpenButton: false,
+                })
+                if (this.#aiSyncedBook) {
+                    this.aiPanel.sync(this.#aiSyncedBook, this.#aiSyncedSurface)
+                }
+                return this.aiPanel
+            }).catch(err => {
+                console.warn('AI panel failed to load', err)
+                this.#aiPanelPromise = null
+                return null
+            })
+        }
+        return this.#aiPanelPromise
+    }
+
+    // Record the AI context for the current book and forward to the panel
+    // if it exists yet. The header button stays usable before the panel
+    // module has ever loaded (click constructs it via #ensureAiPanel).
+    #syncAiPanel(book, surface) {
+        this.#aiSyncedBook = book || null
+        this.#aiSyncedSurface = surface || null
+        this.aiPanel?.sync(book, surface)
+        if (!this.aiPanel) {
+            const btn = document.getElementById('ai-open-btn')
+            if (btn) btn.hidden = !book
+        }
     }
 
     get isContinuousMode() {
@@ -189,6 +285,12 @@ export class ReaderController {
         document.querySelectorAll('.drawer-tab').forEach(btn => {
             btn.addEventListener('click', () => this.#setDrawerTab(btn.dataset.tab))
         })
+
+        // TOC rows are built in chunks on every book open; one delegated
+        // listener on the persistent container serves all of them (and
+        // the expand toggles) instead of per-row listeners.
+        document.getElementById('toc-list')?.addEventListener('click', e =>
+            this.#onTocListClick(e))
 
         // Export notes
         document.getElementById('export-notes-btn')?.addEventListener('click', () => {
@@ -290,6 +392,27 @@ export class ReaderController {
 
         let dragging = false
         let releaseFrac = null
+        let dragFrame = 0
+        let dragPendingFrac = null
+
+        // Coalesce drag pointermove progress-bar writes to at most
+        // one per animation frame (pointermove can fire far faster
+        // than frames); tooltip positioning stays per-event.
+        const scheduleDragBars = frac => {
+            dragPendingFrac = frac
+            if (dragFrame) return
+            dragFrame = requestAnimationFrame(() => {
+                dragFrame = 0
+                const pending = dragPendingFrac
+                dragPendingFrac = null
+                if (pending != null) this.#updateProgressBars(pending)
+            })
+        }
+        const cancelDragBars = () => {
+            if (dragFrame) cancelAnimationFrame(dragFrame)
+            dragFrame = 0
+            dragPendingFrac = null
+        }
 
         const seekTo = frac => {
             this.#updateProgressBars(frac)
@@ -309,18 +432,26 @@ export class ReaderController {
             updateTooltip(e)
             if (!dragging) return
             releaseFrac = fracFromEvent(e)
-            this.#updateProgressBars(releaseFrac)
+            scheduleDragBars(releaseFrac)
         })
         mapEl.addEventListener('pointerup', e => {
             if (!dragging) return
             dragging = false
+            cancelDragBars()
             const frac = releaseFrac ?? fracFromEvent(e)
             releaseFrac = null
             seekTo(frac)
         })
         mapEl.addEventListener('pointercancel', () => {
             dragging = false
+            cancelDragBars()
             releaseFrac = null
+            // The drag moved the bars without navigating; put them
+            // back at the actual reading position.
+            const frac = this.#currentLocation?.fraction
+            if (typeof frac === 'number' && !Number.isNaN(frac)) {
+                this.#updateProgressBars(frac)
+            }
         })
         mapEl.addEventListener('mouseleave', () => {
             if (tooltip) tooltip.hidden = true
@@ -555,7 +686,12 @@ export class ReaderController {
         this.surface?.destroy()
         // One scroll container, two surfaces: PDFs get the first-class
         // main-DOM page stack; EPUBs keep the iframe ContinuousScroller.
-        const SurfaceClass = this.view.book?.isPDF ? PdfPageStack : ContinuousScroller
+        // Each module loads only for the book type that needs it.
+        const viewAtStart = this.view
+        const SurfaceClass = this.view.book?.isPDF
+            ? (await import('./pdf-stack.js')).PdfPageStack
+            : (await import('./continuous-scroll.js')).ContinuousScroller
+        if (this.view !== viewAtStart) return
         this.surface = new SurfaceClass(contEl, this.view, this.settings, {
             onRelocate: detail => this.#onRelocate(detail),
             onSectionReady: bookIndex => this.#drawHighlightsForContinuous(bookIndex),
@@ -607,6 +743,13 @@ export class ReaderController {
 
         this.#headerScrollCleanup?.()
         this.#lastScrollTop = contEl.scrollTop
+        // Direction of the last handled scroll event (-1/0/1). The
+        // popover check only matters when direction flips to downward:
+        // repeated downward events in the same run would otherwise
+        // consult #readerUiOpen on every event. A popover that opens
+        // and closes mid-run therefore waits for the next flip (or a
+        // hover/top transition, which also re-evaluates) to hide.
+        let lastScrollDir = 0
         const onHeaderScroll = () => {
             const top = contEl.scrollTop
             const delta = top - this.#lastScrollTop
@@ -618,15 +761,25 @@ export class ReaderController {
             if (this.surface?.isPinchUiHeld?.()) return
             if (Math.abs(delta) < 4) return
             if (top <= 4) {
+                lastScrollDir = 0
                 this.#headerAutoHidden = false
                 this.#setFocusMode(false)
                 return
             }
             if (delta > 0) {
+                const directionTransition = lastScrollDir <= 0
+                // While hovering the header stays visible by design,
+                // but do not consume the transition or mark the run
+                // downward: the first non-hovering downward event
+                // after the pointer leaves must still evaluate the
+                // popover check, or the header is stuck visible for
+                // the rest of the downward run.
                 if (this.#headerHovering) return
+                lastScrollDir = 1
                 this.#headerAutoHidden = true
-                if (!this.#readerUiOpen()) this.#setFocusMode(true)
+                if (directionTransition && !this.#readerUiOpen()) this.#setFocusMode(true)
             } else {
+                lastScrollDir = -1
                 this.#headerAutoHidden = false
                 this.#setFocusMode(false)
             }
@@ -732,7 +885,7 @@ export class ReaderController {
                 else if (action === 'dictionary') this.#lookupDictionary(text, anchor)
                 else if (action === 'wikipedia') this.#lookupWikipedia(text, anchor)
                 else if (action === 'translate') this.#lookupTranslate(text, anchor)
-                else if (action === 'ask-ai') this.aiPanel?.openSelection(text)
+                else if (action === 'ask-ai') void this.#ensureAiPanel().then(p => p?.openSelection(text))
             })
         })
 
@@ -899,6 +1052,11 @@ export class ReaderController {
             else this.#followLookup()
         })
         document.addEventListener('scroll', e => {
+            // Cheap private flag first: with no lookup anchored there
+            // is nothing to follow, and this capture listener fires
+            // for every scrollable ancestor on every scroll event -
+            // the closest() walk must not run in that common case.
+            if (!this.#lookupAnchor) return
             if (e.target instanceof Element && e.target.closest('#lookup-popover')) return
             this.#followLookup()
         }, { capture: true, passive: true })
@@ -1308,10 +1466,25 @@ export class ReaderController {
         this.#footnoteHref = null
     }
 
-    async open(bookRecord) {
+    // `book` is an optional ready-made foliate book (from import-time
+    // metadata extraction, or the 1-entry session cache): foliate's
+    // view.open() accepts a book object directly and only calls
+    // makeBook() for file/string inputs, so supplying one skips a
+    // second parse of the same file. Ownership transfers to this
+    // controller: on success close() caches/destroys it as usual, on
+    // a failure before it attaches to the view it is destroyed here.
+    async open(bookRecord, book = null) {
         this.close()
+        const gen = ++this.#openGen
+        this.#bookFullyOpen = false
         this.bookRecord = bookRecord
         this.#restoringLocation = true
+
+        const cachedBook = this.#bookCache?.id === bookRecord.id ? this.#bookCache.book : null
+        if (this.#bookCache && !cachedBook) this.#evictBookCache()
+        this.#bookCache = null
+        if (book && cachedBook && book !== cachedBook) this.#destroyBookObject(cachedBook)
+        const suppliedBook = book || cachedBook
 
         const stage = document.getElementById('reader-stage')
         const loading = document.getElementById('reader-loading')
@@ -1333,49 +1506,53 @@ export class ReaderController {
         view.id = 'foliate-view-el'
         this.view = view
 
-        this.#annotations = bookRecord.id ? await getAnnotations(bookRecord.id) : []
-        this.#rebuildAnnotationMap()
-
-        view.addEventListener('load', e => this.#onSectionLoad(e.detail))
-        view.addEventListener('relocate', e => {
-            if (!this.isContinuousMode) this.#onRelocate(e.detail)
-        })
-        view.addEventListener('link', e => {
-            this.#footnoteHandler.handle(view.book, e)
-        })
-        view.addEventListener('external-link', e => {
-            e.preventDefault()
-            if (confirm(`Open external link?\n${e.detail.href_}`)) {
-                window.open(e.detail.href_, '_blank', 'noopener,noreferrer')
-            }
-        })
-        view.addEventListener('create-overlay', () => {
-            this.#drawAllHighlights()
-        })
-        view.addEventListener('draw-annotation', e => {
-            const { draw, annotation } = e.detail
-            const colorInfo = resolveHighlightColor(annotation.color)
-            draw(Overlayer.highlight, { color: colorInfo.hex })
-        })
-        view.addEventListener('show-annotation', e => {
-            const { value, range } = e.detail
-            const ann = this.#annotationsByCfi.get(value)
-            if (ann) this.#openAnnotationPopover(ann, range)
-        })
-        view.history.addEventListener('index-change', () => this.#updateHistoryButtons())
-
-        stage.querySelector('foliate-view')?.remove()
-        stage.prepend(view)
-
         try {
-            await view.open(bookRecord.file)
+            this.#annotations = bookRecord.id ? await getAnnotations(bookRecord.id) : []
+            this.#rebuildAnnotationMap()
 
-            view.book.transformTarget?.addEventListener('data', ({ detail }) => {
-                detail.data = Promise.resolve(detail.data).catch(err => {
-                    console.warn(`Failed to load resource ${detail.name}`, err)
-                    return ''
-                })
+            view.addEventListener('load', e => this.#onSectionLoad(e.detail))
+            view.addEventListener('relocate', e => {
+                if (!this.isContinuousMode) this.#onRelocate(e.detail)
             })
+            view.addEventListener('link', e => {
+                this.#footnoteHandler.handle(view.book, e)
+            })
+            view.addEventListener('external-link', e => {
+                e.preventDefault()
+                if (confirm(`Open external link?\n${e.detail.href_}`)) {
+                    window.open(e.detail.href_, '_blank', 'noopener,noreferrer')
+                }
+            })
+            view.addEventListener('create-overlay', () => {
+                this.#drawAllHighlights()
+            })
+            view.addEventListener('draw-annotation', e => {
+                const { draw, annotation } = e.detail
+                const colorInfo = resolveHighlightColor(annotation.color)
+                draw(Overlayer.highlight, { color: colorInfo.hex })
+            })
+            view.addEventListener('show-annotation', e => {
+                const { value, range } = e.detail
+                const ann = this.#annotationsByCfi.get(value)
+                if (ann) this.#openAnnotationPopover(ann, range)
+            })
+            view.history.addEventListener('index-change', () => this.#updateHistoryButtons())
+
+            stage.querySelector('foliate-view')?.remove()
+            stage.prepend(view)
+
+            await view.open(suppliedBook || bookRecord.file)
+            if (gen !== this.#openGen || this.view !== view) return
+
+            if (view.book.transformTarget && !this.#transformBoundBooks.has(view.book)) {
+                this.#transformBoundBooks.add(view.book)
+                view.book.transformTarget.addEventListener('data', ({ detail }) => {
+                    detail.data = Promise.resolve(detail.data).catch(err => {
+                        console.warn(`Failed to load resource ${detail.name}`, err)
+                        return ''
+                    })
+                })
+            }
 
             const title = bookRecord.title || 'Untitled Book'
             document.title = `${title} — Folio`
@@ -1396,9 +1573,11 @@ export class ReaderController {
                 drawerCover.hidden = true
             }
 
-            // Build TOC & Segmented Chapter Map
-            this.#renderTOC(view.book.toc || [])
-            await this.#buildChapterSegments()
+            // TOC & Segmented Chapter Map are built after the surface
+            // is positioned (below): segment resolution awaits one
+            // destination lookup per outline leaf and the TOC is a
+            // full DOM tree, so neither must gate the first painted
+            // page. Both are scheduled there like-for-like.
             this.#renderNotesTab()
             this.#clearSearch()
 
@@ -1423,10 +1602,13 @@ export class ReaderController {
                     showTextStart: true,
                 })
             }
+            if (gen !== this.#openGen || this.view !== view) return
 
             this.#epubAiContext?.destroy()
             this.#epubAiContext = null
             if (!isPdf) {
+                const { EpubAiContext } = await import('./ai/epub-context.js')
+                if (this.view !== view) return
                 this.#epubAiContext = new EpubAiContext({
                     book: view.book,
                     getCurrentSection: () => {
@@ -1443,26 +1625,118 @@ export class ReaderController {
                     },
                 })
             }
-            this.aiPanel?.sync(bookRecord, isPdf ? this.surface : this.#epubAiContext)
+            this.#syncAiPanel(bookRecord, isPdf ? this.surface : this.#epubAiContext)
+            // Deferred segment build (see note at #renderTOC above): the
+            // bottom chapter map pops in once destinations resolve.
+            void this.#buildChapterSegments().catch(() => {})
+            // Deferred TOC build, same rationale: rows chunk in on idle
+            // slices after first paint instead of blocking the open.
+            void this.#renderTOC(view.book.toc || []).catch(() => {})
 
             this.#restoringLocation = false
-            await this.#persistProgress().catch(() => {})
-
-            if (bookRecord.id) {
-                await updateBookProgress(bookRecord.id, { lastOpenedAt: Date.now() })
-            }
+            // Fire-and-forget: #persistProgress already stamps
+            // lastOpenedAt, so no separate progress write is needed,
+            // and the IDB round-trip must not delay hiding the loading
+            // spinner in the finally below.
+            this.#persistProgress().catch(() => {})
 
             document.addEventListener('keydown', this.#boundKeydown)
             document.addEventListener('click', this.#boundDocClick)
             this.#updateHistoryButtons()
+            // Open fully succeeded from here on: close() may cache
+            // this book for session reuse (see #bookFullyOpen).
+            this.#bookFullyOpen = true
+            // PDFs import without a cover (see app.js #extractMetadata:
+            // rendering page 1 at import can cost seconds of font
+            // compilation in a throwaway worker). Capture the thumbnail
+            // from the already-rendered page-1 canvas instead.
+            if (isPdf && bookRecord.id && !bookRecord.cover) {
+                void this.#capturePdfCover(bookRecord, view)
+            }
+        } catch (err) {
+            // Any open failure poisons the book for reuse, whether it
+            // came from handoff/cache or was just made from the file
+            // and attached before a later step failed: dead-mark and
+            // destroy it so close() can never stash it into the
+            // session cache and resurrect it on the next open.
+            const failedBook = view.book || suppliedBook
+            this.#bookFullyOpen = false
+            if (failedBook && !this.#deadBooks.has(failedBook)) {
+                this.#deadBooks.add(failedBook)
+                this.#destroyBookObject(failedBook)
+            }
+            throw err
         } finally {
             this.#restoringLocation = false
             if (loading) loading.hidden = true
         }
     }
 
+    // Deferred PDF cover: poll (bounded, this book/view only) for the
+    // page-1 canvas to be painted, then thumbnail it into the record.
+    // If the reader resumes mid-book and never visits page 1, no cover
+    // is captured and the shelf keeps showing the palette fallback.
+    async #capturePdfCover(bookRecord, viewAtOpen) {
+        try {
+            for (let attempt = 0; attempt < 60; attempt++) {
+                if (this.view !== viewAtOpen || this.bookRecord !== bookRecord) return
+                const src = document.querySelector(
+                    '.pdf-page[data-page-index="0"] canvas.pdf-canvas')
+                if (src && src.width > 0) {
+                    // Give the raster a moment to actually paint the
+                    // sized bitmap (width is set before page.render).
+                    await new Promise(r => setTimeout(r, 350))
+                    if (this.view !== viewAtOpen || this.bookRecord !== bookRecord) return
+                    const scale = Math.min(1, 340 / src.width)
+                    const canvas = document.createElement('canvas')
+                    canvas.width = Math.max(1, Math.round(src.width * scale))
+                    canvas.height = Math.max(1, Math.round(src.height * scale))
+                    const ctx = canvas.getContext('2d')
+                    ctx.fillStyle = '#fff'
+                    ctx.fillRect(0, 0, canvas.width, canvas.height)
+                    ctx.drawImage(src, 0, 0, canvas.width, canvas.height)
+                    const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.82))
+                    if (!blob || this.view !== viewAtOpen) return
+                    bookRecord.cover = blob
+                    await updateBookCover(bookRecord.id, blob)
+                    return
+                }
+                await new Promise(r => setTimeout(r, 500))
+            }
+        } catch { /* cover is best-effort */ }
+    }
+
+    #destroyBookObject(book) {
+        try {
+            Promise.resolve(book?.destroy?.()).catch(() => {})
+        } catch { /* already destroyed */ }
+    }
+
+    #stashBookCache(id, book) {
+        if (this.#bookCache?.book === book) {
+            this.#bookCache.id = id
+            return
+        }
+        this.#evictBookCache()
+        this.#bookCache = { id, book }
+    }
+
+    #evictBookCache() {
+        const cached = this.#bookCache
+        this.#bookCache = null
+        if (cached) this.#destroyBookObject(cached.book)
+    }
+
+    // Drop the session-cached book for a record (e.g. it was deleted
+    // from the library), destroying it so it cannot be resurrected.
+    invalidateCachedBook(id) {
+        if (this.#bookCache?.id === id) this.#evictBookCache()
+    }
+
     close() {
-        this.aiPanel?.sync(null, null)
+        // Invalidate any in-flight open()/segment build (see #openGen).
+        this.#openGen++
+        this.#syncAiPanel(null, null)
         this.#epubAiContext?.destroy()
         this.#epubAiContext = null
         this.#persistProgress().catch(() => {})
@@ -1492,21 +1766,45 @@ export class ReaderController {
             console.error('Failed to leave continuous scroll:', err)
         }
         this.#searchToken++
+        // Cancel any in-flight chunked TOC build / pending label
+        // enrichment for the closing book (build slices also check
+        // the token and the view identity before touching the DOM).
+        this.#tocRenderToken++
+        this.#tocEnrichQueue = []
+        this.#tocCurrentHref = null
+        this.#tocHighlightedEl = null
+        // Drop the closing book's TOC outright: its rows, anchors and
+        // flat label list must not leak into the next book (the
+        // deferred segment build reads #tocFlat for fallback labels,
+        // and a stale drawer would show the previous book's TOC).
+        this.#tocFlat = []
+        this.#tocAnchors.clear()
+        document.getElementById('toc-list')?.replaceChildren()
         if (this.view) {
-            // foliate-view.close() does not destroy the book. For PDFs that
-            // would leak the PDF.js worker/transport, so destroy explicitly
-            // (EPUB books have no such destroy and are untouched).
-            const pdfBook = this.view.book?.isPDF ? this.view.book : null
+            const closingBook = this.view.book || null
+            const closingId = this.bookRecord?.id || null
             try {
                 this.view.close()
             } catch (err) {
                 console.error('Failed to close book view:', err)
             }
-            if (pdfBook) {
-                try {
-                    Promise.resolve(pdfBook.destroy()).catch(() => {})
-                } catch { /* already destroyed */ }
+            // foliate-view.close() destroys the renderer only, never
+            // the book. Retain this one book as the 1-entry session
+            // cache instead of dropping it: reopening the same record
+            // then skips makeBook entirely. The cache is bounded -
+            // stashing a different book, evicting on a different open,
+            // or deleting this record destroys the evicted book,
+            // which for PDFs terminates the PDF worker/transport
+            // that retaining it would otherwise leak (the reason PDF
+            // books used to be destroyed unconditionally here). A
+            // book with no record id, one from an open that never
+            // fully succeeded (#bookFullyOpen false), or one already
+            // destroyed after a failed open, is destroyed/not cached.
+            if (closingBook && !this.#deadBooks.has(closingBook)) {
+                if (closingId && this.#bookFullyOpen) this.#stashBookCache(closingId, closingBook)
+                else this.#destroyBookObject(closingBook)
             }
+            this.#bookFullyOpen = false
             this.view.remove()
             this.view = null
         }
@@ -1524,6 +1822,9 @@ export class ReaderController {
         this.#segments = []
         this.#segmentsExact = []
         this.#chapters = []
+        this.#segNodes = []
+        this.#segFills = []
+        this.#segBarState = []
         document.title = 'Folio'
     }
 
@@ -1833,7 +2134,18 @@ export class ReaderController {
     }
 
     async #persistProgress() {
-        if (!this.bookRecord?.id || !this.#currentLocation) return
+        if (!this.bookRecord?.id) return
+        if (!this.#currentLocation) {
+            // No relocation has landed yet (open tail firing before
+            // first paint settles, or close before any relocate): the
+            // full patch has no location to write, but lastOpenedAt
+            // must still be stamped or library ordering never
+            // reflects this open.
+            const lastOpenedAt = Date.now()
+            this.bookRecord.lastOpenedAt = lastOpenedAt
+            await updateBookProgress(this.bookRecord.id, { lastOpenedAt })
+            return
+        }
         const { cfi, fraction, tocItem } = this.#currentLocation
         const patch = {
             fraction: typeof fraction === 'number' && !Number.isNaN(fraction) ? fraction : (this.bookRecord.fraction || 0),
@@ -1872,6 +2184,8 @@ export class ReaderController {
     async #buildChapterSegments() {
         const segEl = document.getElementById('chapter-segments')
         if (!segEl || !this.view) return
+        const segGen = this.#openGen
+        const segView = this.view
 
         const fractions = this.view.getSectionFractions() || []
         const book = this.view.book
@@ -1879,23 +2193,41 @@ export class ReaderController {
             item.subitems?.length ? leaves(item.subitems) : [item])
 
         const chapterMap = new Map()
-        for (const item of leaves(book.toc || [])) {
-            const label = (item.label || '').replace(/\s+/g, ' ').trim()
-            if (!label || !item.href) continue
-            // PDF resolveHref is async; EPUB/others may be sync. Awaiting
-            // either keeps the TOC chapter map accurate for PDF outlines.
-            let resolved
-            try { resolved = await book.resolveHref?.(item.href) } catch { continue }
-            if (!resolved || typeof resolved.index !== 'number') continue
+        // Resolve destinations with bounded concurrency (PDF outlines can
+        // have hundreds of leaves; serial resolution gated book open).
+        const leafItems = leaves(book.toc || [])
+            .map(item => ({
+                label: (item.label || '').replace(/\s+/g, ' ').trim(),
+                href: item.href,
+            }))
+            .filter(item => item.label && item.href)
+        const resolvedItems = new Array(leafItems.length)
+        let cursor = 0
+        const workers = Array.from({ length: Math.min(8, leafItems.length) }, async () => {
+            while (cursor < leafItems.length) {
+                const i = cursor++
+                try { resolvedItems[i] = await book.resolveHref?.(leafItems[i].href) }
+                catch { resolvedItems[i] = null }
+            }
+        })
+        await Promise.all(workers)
+        // Superseded while resolving destinations: do not assign this
+        // book's chapters/segments over the current book's. (No await
+        // between here and the assignments below, so one check covers
+        // both.)
+        if (segGen !== this.#openGen || this.view !== segView) return
+        leafItems.forEach((item, i) => {
+            const resolved = resolvedItems[i]
+            if (!resolved || typeof resolved.index !== 'number') return
             const startFrac = fractions[resolved.index]
-            if (typeof startFrac !== 'number') continue
+            if (typeof startFrac !== 'number') return
             chapterMap.set(resolved.index, {
                 startFrac,
-                label,
+                label: item.label,
                 bookIndex: resolved.index,
                 fromTOC: true,
             })
-        }
+        })
 
         const chapters = []
         if (chapterMap.size >= 3) {
@@ -1980,6 +2312,12 @@ export class ReaderController {
                 <div class="chapter-seg-fill"></div>
             </div>
         `).join('')
+        // Cache the freshly built nodes/fills and reset per-segment
+        // write state so #updateProgressBars never re-queries the DOM
+        // and only writes values that actually changed.
+        this.#segNodes = Array.from(segEl.querySelectorAll('.chapter-seg'))
+        this.#segFills = this.#segNodes.map(node => node.querySelector('.chapter-seg-fill'))
+        this.#segBarState = segments.map(() => ({ width: null, past: null, current: null }))
     }
 
     #findSegmentIndexAtFraction(frac) {
@@ -2003,30 +2341,64 @@ export class ReaderController {
     }
 
     #findChapterAtFraction(frac) {
-        if (!this.#chapters.length) return null
-        for (let i = this.#chapters.length - 1; i >= 0; i--) {
-            if (frac >= this.#chapters[i].startFrac - 0.0005) return this.#chapters[i]
+        const chapters = this.#chapters
+        if (!chapters.length) return null
+        // #chapters startFrac is non-decreasing by construction (see
+        // #buildChapterSegments: the TOC branch sorts by startFrac,
+        // the fallback walks foliate's cumulative section fractions
+        // in order), so binary-search the last chapter starting at
+        // or before frac. The 0.0005 tolerance and the fallthrough to
+        // chapters[0] when before the first start match the previous
+        // reverse linear scan exactly, duplicates included.
+        const target = frac + 0.0005
+        let lo = 0
+        let hi = chapters.length
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1
+            if (chapters[mid].startFrac <= target) lo = mid + 1
+            else hi = mid
         }
-        return this.#chapters[0]
+        return chapters[Math.max(0, lo - 1)]
     }
 
     #updateProgressBars(fraction) {
         const clamped = Math.max(0, Math.min(1, fraction))
-        const mapEl = document.getElementById('chapter-map')
-        if (mapEl) mapEl.setAttribute('aria-valuenow', String(Math.round(clamped * 100)))
+        const mapEl = this.#elChapterMap
+        if (mapEl) {
+            const aria = String(Math.round(clamped * 100))
+            if (aria !== this.#chapterMapAria) {
+                mapEl.setAttribute('aria-valuenow', aria)
+                this.#chapterMapAria = aria
+            }
+        }
 
-        const segNodes = document.querySelectorAll('#chapter-segments .chapter-seg')
-        segNodes.forEach((node, idx) => {
+        const segNodes = this.#segNodes
+        const segFills = this.#segFills
+        const segStates = this.#segBarState
+        for (let idx = 0; idx < segNodes.length; idx++) {
             const seg = this.#segments[idx]
-            if (!seg) return
-            const fill = node.querySelector('.chapter-seg-fill')
+            if (!seg) continue
             const span = Math.max(0.0001, seg.endFrac - seg.startFrac)
             const local = Math.max(0, Math.min(1, (clamped - seg.startFrac) / span))
             const past = clamped > seg.endFrac + 0.0005
-            if (fill) fill.style.width = past ? '100%' : `${(local * 100).toFixed(1)}%`
-            node.classList.toggle('past', past)
-            node.classList.toggle('current', clamped >= seg.startFrac - 0.0005 && clamped <= seg.endFrac + 0.0005)
-        })
+            const width = past ? '100%' : `${(local * 100).toFixed(1)}%`
+            const current = clamped >= seg.startFrac - 0.0005 && clamped <= seg.endFrac + 0.0005
+            let state = segStates[idx]
+            if (!state) state = segStates[idx] = { width: null, past: null, current: null }
+            const fill = segFills[idx]
+            if (fill && state.width !== width) {
+                fill.style.width = width
+                state.width = width
+            }
+            if (state.past !== past) {
+                segNodes[idx].classList.toggle('past', past)
+                state.past = past
+            }
+            if (state.current !== current) {
+                segNodes[idx].classList.toggle('current', current)
+                state.current = current
+            }
+        }
     }
 
     async #stepChapter(delta) {
@@ -2039,110 +2411,198 @@ export class ReaderController {
     }
 
     // ---- TOC with Full Chapter Names & Enrichment ----
-    #renderTOC(toc) {
+    // Rows are built in idle/rAF slices after first paint (see the
+    // deferred call in open()): a large TOC used to build its whole
+    // DOM tree synchronously before the surface positioned. One
+    // delegated click listener on the persistent #toc-list container
+    // (bound in #initStaticUI) serves every row and expand toggle,
+    // and labels are set via textContent, never innerHTML.
+    async #renderTOC(toc) {
         const container = document.getElementById('toc-list')
+        const token = ++this.#tocRenderToken
+        const view = this.view
         this.#tocAnchors.clear()
         this.#tocFlat = []
+        this.#tocEnrichQueue = []
+        // Anchors are rebuilt below; drop the stale highlighted
+        // element so the post-build re-apply sets the new one.
+        this.#tocHighlightedEl = null
         if (!container) return
 
         if (!toc.length) {
-            container.innerHTML = '<div class="drawer-empty">This book does not include a table of contents.</div>'
+            const empty = document.createElement('div')
+            empty.className = 'drawer-empty'
+            empty.textContent = 'This book does not include a table of contents.'
+            container.replaceChildren(empty)
             return
         }
 
+        const root = document.createElement('ol')
+        root.className = 'toc-tree'
+        container.replaceChildren(root)
+
+        // Let the first painted page win before the first slice.
+        await this.#nextIdleFrame()
+        if (token !== this.#tocRenderToken || this.view !== view) return
+
         let topLevelCounter = 0
         const enrichQueue = []
+        // Explicit stack instead of recursion so the build can pause
+        // between slices; frames are { items, index, depth, ol } and
+        // are visited depth-first, matching the old recursive order.
+        const stack = [{ items: toc, index: 0, depth: 0, ol: root }]
 
-        const buildList = (items, depth = 0) => {
-            const ol = document.createElement('ol')
-            ol.className = depth === 0 ? 'toc-tree' : 'toc-sublist'
-            for (const item of items) {
-                const rawLabel = (item.label || '').replace(/\s+/g, ' ').trim()
-                if (rawLabel) this.#tocFlat.push({ label: rawLabel, href: item.href })
-                if (depth === 0) topLevelCounter++
+        const buildOne = () => {
+            const frame = stack[stack.length - 1]
+            const { depth, ol } = frame
+            const item = frame.items[frame.index++]
+            if (frame.index >= frame.items.length) stack.pop()
 
-                const li = document.createElement('li')
-                const row = document.createElement('div')
-                row.className = 'toc-row'
-                row.style.setProperty('--depth', String(depth))
+            const rawLabel = (item.label || '').replace(/\s+/g, ' ').trim()
+            if (rawLabel) this.#tocFlat.push({ label: rawLabel, href: item.href })
+            if (depth === 0) topLevelCounter++
 
-                const hasKids = Array.isArray(item.subitems) && item.subitems.length > 0
-                let subEl = null
+            const li = document.createElement('li')
+            const row = document.createElement('div')
+            row.className = 'toc-row'
+            row.style.setProperty('--depth', String(depth))
 
-                if (hasKids) {
-                    const expBtn = document.createElement('button')
-                    expBtn.type = 'button'
-                    expBtn.className = 'toc-expand'
-                    expBtn.setAttribute('aria-expanded', 'true')
-                    expBtn.setAttribute('aria-label', 'Toggle subsections')
-                    expBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="m6 9 6 6 6-6"/></svg>'
-                    expBtn.addEventListener('click', e => {
-                        e.stopPropagation()
-                        const expanded = expBtn.getAttribute('aria-expanded') === 'true'
-                        expBtn.setAttribute('aria-expanded', String(!expanded))
-                        if (subEl) subEl.hidden = expanded
-                    })
-                    row.append(expBtn)
-                }
-
-                const link = document.createElement(item.href ? 'a' : 'span')
-                link.className = 'toc-link'
-
-                // Split optional "Title — Subtitle" nicely so chapter name stands out clearly
-                const parts = rawLabel.split(/\s+[—–]\s+/)
-                const mainTitle = parts[0] || 'Untitled Section'
-                const subTitle = parts.slice(1).join(' — ')
-
-                const numHtml = depth === 0
-                    ? `<span class="toc-num">${String(topLevelCounter).padStart(2, '0')}</span>`
-                    : ''
-                link.innerHTML = `
-                    ${numHtml}
-                    <span class="toc-text">
-                        <span class="toc-name">${escapeHtml(mainTitle)}</span>
-                        ${subTitle ? `<span class="toc-sub">${escapeHtml(subTitle)}</span>` : ''}
-                    </span>
-                `
-
-                if (item.href) {
-                    link.href = '#'
-                    this.#tocAnchors.set(item.href, link)
-                    link.addEventListener('click', e => {
-                        e.preventDefault()
-                        this.#navigateTo(item.href).catch(err => console.error(err))
-                        if (window.innerWidth < 900) this.closeDrawer()
-                    })
-
-                    // Queue heading enrichment if the TOC entry only gave a bare chapter number
-                    if (isBareChapterNumber(rawLabel)) {
-                        enrichQueue.push({ href: item.href, link, rawLabel })
-                    }
-                }
-                row.append(link)
-                li.append(row)
-
-                if (hasKids) {
-                    subEl = buildList(item.subitems, depth + 1)
-                    li.append(subEl)
-                }
-                ol.append(li)
+            const hasKids = Array.isArray(item.subitems) && item.subitems.length > 0
+            if (hasKids) {
+                const expBtn = document.createElement('button')
+                expBtn.type = 'button'
+                expBtn.className = 'toc-expand'
+                expBtn.setAttribute('aria-expanded', 'true')
+                expBtn.setAttribute('aria-label', 'Toggle subsections')
+                expBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="m6 9 6 6 6-6"/></svg>'
+                row.append(expBtn)
             }
-            return ol
+
+            const link = document.createElement(item.href ? 'a' : 'span')
+            link.className = 'toc-link'
+
+            // Split optional "Title — Subtitle" nicely so chapter name stands out clearly
+            const parts = rawLabel.split(/\s+[—–]\s+/)
+            const mainTitle = parts[0] || 'Untitled Section'
+            const subTitle = parts.slice(1).join(' — ')
+
+            if (depth === 0) {
+                const num = document.createElement('span')
+                num.className = 'toc-num'
+                num.textContent = String(topLevelCounter).padStart(2, '0')
+                link.append(num)
+            }
+            const text = document.createElement('span')
+            text.className = 'toc-text'
+            const name = document.createElement('span')
+            name.className = 'toc-name'
+            name.textContent = mainTitle
+            text.append(name)
+            if (subTitle) {
+                const sub = document.createElement('span')
+                sub.className = 'toc-sub'
+                sub.textContent = subTitle
+                text.append(sub)
+            }
+            link.append(text)
+
+            if (item.href) {
+                link.href = '#'
+                link.dataset.tocHref = item.href
+                this.#tocAnchors.set(item.href, link)
+
+                // Queue heading enrichment if the TOC entry only gave a bare chapter number.
+                // It is parked in #tocEnrichQueue and only drained when
+                // the drawer first opens (see #drainTocEnrich).
+                if (isBareChapterNumber(rawLabel)) {
+                    enrichQueue.push({ href: item.href, link, rawLabel })
+                }
+            }
+            row.append(link)
+            li.append(row)
+            ol.append(li)
+
+            if (hasKids) {
+                const subOl = document.createElement('ol')
+                subOl.className = 'toc-sublist'
+                li.append(subOl)
+                stack.push({ items: item.subitems, index: 0, depth: depth + 1, ol: subOl })
+            }
         }
 
-        container.replaceChildren(buildList(toc))
-        if (enrichQueue.length) this.#enrichBareTOCLabels(enrichQueue)
+        const SLICE = 80
+        while (stack.length) {
+            if (token !== this.#tocRenderToken || this.view !== view) return
+            let built = 0
+            while (built++ < SLICE && stack.length) buildOne()
+            if (stack.length) await this.#nextIdleFrame()
+        }
+
+        // Build finished for the current book: park the enrichment
+        // queue (drained on first drawer open, or right away if the
+        // drawer is already open) and re-apply the current-page
+        // highlight, which may have fired while rows were building.
+        this.#tocEnrichQueue = enrichQueue
+        if (this.#tocCurrentHref) this.#highlightCurrentTOC(this.#tocCurrentHref)
+        if (this.#drawerOpen) this.#drainTocEnrich()
     }
 
-    async #enrichBareTOCLabels(queue) {
-        if (!this.view?.book) return
-        const book = this.view.book
+    #nextIdleFrame() {
+        return new Promise(resolve => {
+            if (typeof requestIdleCallback === 'function') {
+                requestIdleCallback(() => resolve(), { timeout: 300 })
+            } else {
+                requestAnimationFrame(() => resolve())
+            }
+        })
+    }
+
+    // Single delegated handler for all TOC rows (bound once on the
+    // container): expand toggles flip their sublist, links navigate.
+    #onTocListClick(e) {
+        const toggle = e.target.closest?.('.toc-expand')
+        if (toggle) {
+            const expanded = toggle.getAttribute('aria-expanded') === 'true'
+            toggle.setAttribute('aria-expanded', String(!expanded))
+            const sub = toggle.closest('li')?.querySelector(':scope > .toc-sublist')
+            if (sub) sub.hidden = expanded
+            return
+        }
+        const link = e.target.closest?.('a.toc-link')
+        if (!link) return
+        const href = link.dataset?.tocHref
+        if (!href) return
+        e.preventDefault()
+        this.#navigateTo(href).catch(err => console.error(err))
+        if (window.innerWidth < 900) this.closeDrawer()
+    }
+
+    // Enrichment parses up to 40 section documents; it must not compete
+    // with the first painted page, so it only runs once the drawer has
+    // been opened for this book. Draining clears the queue, so it runs
+    // at most once per TOC build.
+    #drainTocEnrich() {
+        if (!this.#tocEnrichQueue.length) return
+        const queue = this.#tocEnrichQueue
+        this.#tocEnrichQueue = []
+        void this.#enrichBareTOCLabels(queue, this.view, this.#tocRenderToken)
+    }
+
+    async #enrichBareTOCLabels(queue, view, token) {
+        if (!view?.book) return
+        const book = view.book
         for (const item of queue.slice(0, 40)) {
+            // Cancel-safe: a book change (or close) bumps the token and
+            // swaps the view, and stale rows are detached from the DOM.
+            if (token !== this.#tocRenderToken || this.view !== view || !item.link?.isConnected) continue
             try {
-                const resolved = book.resolveHref?.(item.href)
+                // PDF resolveHref is async (EPUB's is sync); awaiting
+                // either keeps the section lookup correct for both.
+                const resolved = await book.resolveHref?.(item.href)
                 const sec = resolved != null ? book.sections[resolved.index] : null
                 if (!sec?.createDocument) continue
                 const doc = await sec.createDocument()
+                if (token !== this.#tocRenderToken || this.view !== view || !item.link?.isConnected) continue
                 const headings = Array.from(doc.querySelectorAll('h1, h2, h3'))
                     .map(h => h.textContent.replace(/\s+/g, ' ').trim())
                     .filter(t => t && t.length > 1 && t.length < 120 && !isBareChapterNumber(t))
@@ -2164,11 +2624,15 @@ export class ReaderController {
     }
 
     #highlightCurrentTOC(href) {
-        for (const el of this.#tocAnchors.values()) {
-            el.removeAttribute('aria-current')
-        }
-        if (!href) return
-        const active = this.#tocAnchors.get(href)
+        this.#tocCurrentHref = href || null
+        const active = href ? (this.#tocAnchors.get(href) || null) : null
+        // Only the previously highlighted anchor can carry the
+        // attribute, so moving the highlight is one remove + one set;
+        // an unchanged target (the common case when relocating within
+        // a chapter) writes nothing.
+        if (this.#tocHighlightedEl === active) return
+        if (this.#tocHighlightedEl) this.#tocHighlightedEl.removeAttribute('aria-current')
+        this.#tocHighlightedEl = active
         if (active) active.setAttribute('aria-current', 'page')
     }
 
@@ -2307,20 +2771,26 @@ export class ReaderController {
     }
 
     #showSelectionPopover(doc, range) {
-        const pop = document.getElementById('selection-popover')
+        const pop = this.#elSelectionPop
         if (!pop) return
+        this.#selectionPopOpen = true
         this.#cancelDockHide()
         this.#dockHoldUntil = 0
-        document.getElementById('reader-view')?.classList.remove('dock-open')
-        document.getElementById('reader-view')?.classList.add('has-selection')
+        this.#elReaderView?.classList.remove('dock-open')
+        this.#elReaderView?.classList.add('has-selection')
         const rect = this.#getViewportRectForRange(doc, range)
         this.#positionPopover(pop, rect)
     }
 
     #hideSelectionPopover() {
-        const pop = document.getElementById('selection-popover')
+        // Hot path: #onRelocate calls this on every relocation. When
+        // the popover (and its more-menu) is already closed and no
+        // selection is active, there is nothing to clean up.
+        if (!this.#selectionPopOpen) return
+        this.#selectionPopOpen = false
+        const pop = this.#elSelectionPop
         if (pop) pop.hidden = true
-        document.getElementById('reader-view')?.classList.remove('has-selection')
+        this.#elReaderView?.classList.remove('has-selection')
         this.#closeSelectionMore()
         this.#activeSelection = null
     }
@@ -2405,8 +2875,9 @@ export class ReaderController {
     }
 
     #openAnnotationPopover(ann, range, docOverride = null, anchorRect = null) {
-        const pop = document.getElementById('annotation-popover')
+        const pop = this.#elAnnotationPop
         if (!pop) return
+        this.#annotationPopOpen = true
         this.#hideSelectionPopover()
         this.#activeAnnotation = ann
 
@@ -2441,7 +2912,13 @@ export class ReaderController {
     }
 
     #hideAnnotationPopover() {
-        const pop = document.getElementById('annotation-popover')
+        // Same relocate-hot-path guard as #hideSelectionPopover:
+        // #activeAnnotation/anchor are only set inside
+        // #openAnnotationPopover (which sets the flag), so flag-off
+        // means there is nothing to clean up.
+        if (!this.#annotationPopOpen) return
+        this.#annotationPopOpen = false
+        const pop = this.#elAnnotationPop
         if (pop) pop.hidden = true
         this.#annotationAnchorRect = null
         this.#annotationAnchorRange = null
@@ -2646,6 +3123,9 @@ export class ReaderController {
     openDrawer(tab = null) {
         this.#closeAppearancePopover()
         this.#drawerOpen = true
+        // First drawer open for this book: run the deferred bare-label
+        // enrichment now that the TOC is actually being looked at.
+        this.#drainTocEnrich()
         const readerView = document.getElementById('reader-view')
         const toggleBtn = document.getElementById('drawer-toggle-btn')
         readerView?.classList.add('sidebar-open')
@@ -2730,16 +3210,21 @@ export class ReaderController {
     }
 
     #setFocusMode(enabled) {
+        // Scroll handlers call this on every qualifying event; when
+        // the mode is unchanged there is no class write to make.
+        // (#focusMode is only ever written here, and the class is
+        // only ever toggled here, so the two cannot desync.)
+        if (this.#focusMode === enabled) return
         this.#focusMode = enabled
-        document.getElementById('reader-view')?.classList.toggle('focus-mode', enabled)
+        this.#elReaderView?.classList.toggle('focus-mode', enabled)
     }
 
     #readerUiOpen() {
-        return !document.getElementById('appearance-popover')?.hidden
-            || !document.getElementById('selection-popover')?.hidden
-            || !document.getElementById('annotation-popover')?.hidden
-            || !document.getElementById('lookup-popover')?.hidden
-            || !document.getElementById('footnote-card')?.hidden
+        return !this.#elAppearancePop?.hidden
+            || !this.#elSelectionPop?.hidden
+            || !this.#elAnnotationPop?.hidden
+            || !this.#elLookupPop?.hidden
+            || !this.#elFootnoteCard?.hidden
     }
 
     #cancelHeaderHide() {

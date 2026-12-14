@@ -1020,6 +1020,26 @@ class AIChatView {
 // Manager: session store, popups, dock, picker, shared endpoint settings.
 // ---------------------------------------------------------------------------
 
+// AI styles live in ./ai.css (split out of styles.css so the library
+// does not pay for them). Injected once, after styles.css/reader.css,
+// when the panel is first constructed. On error the flag is cleared
+// (and the dead link removed) so a later panel construction retries.
+let aiCSSInjected = false
+const ensureAICSS = () => {
+    if (aiCSSInjected) return
+    aiCSSInjected = true
+    if (document.querySelector('link[data-folio-ai-css]')) return
+    const link = document.createElement('link')
+    link.rel = 'stylesheet'
+    link.href = new URL('./ai.css', import.meta.url).href
+    link.dataset.folioAiCss = '1'
+    link.addEventListener('error', () => {
+        aiCSSInjected = false
+        link.remove()
+    }, { once: true })
+    document.head.append(link)
+}
+
 export class AIPanel {
     #getSurface
     #getBook
@@ -1047,7 +1067,8 @@ export class AIPanel {
     #resizeFrame = 0
     #resizePending = 0
 
-    constructor({ getSurface, getBook, onToast, getOverlayAI }) {
+    constructor({ getSurface, getBook, onToast, getOverlayAI, bindOpenButton = true }) {
+        ensureAICSS()
         this.#getSurface = getSurface
         this.#getBook = getBook
         this.#onToast = onToast
@@ -1083,7 +1104,9 @@ export class AIPanel {
             this.dockResize.addEventListener('keydown', e => this.#onDockResizeKeydown(e))
         }
 
-        this.openBtn?.addEventListener('click', () => this.toggleDock())
+        // The reader constructs this panel lazily and owns the header
+        // button binding until then (bindOpenButton: false there).
+        if (bindOpenButton) this.openBtn?.addEventListener('click', () => this.toggleDock())
         document.getElementById('ai-dock-menu-btn')?.addEventListener('click', e => {
             e.stopPropagation()
             this.openDockMenu(e.currentTarget)
